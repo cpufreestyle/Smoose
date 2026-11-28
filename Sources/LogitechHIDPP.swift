@@ -364,20 +364,47 @@ final class HIDPPNameCache {
 enum HIDPPNameReader {
     /// 在一条已经打开的会话上读一次真实型号。返回 nil = 不支持 / 未响应 / 名字为空。
     /// `awake` = true 表示这条会话刚发过别的请求，接收器已经被唤醒，可跳过预热。
+    ///
+    /// 2026-11-28 真机补充：接收器偶发回 HID++ 错误帧 `10 01 8F 00 08 08 00`
+    /// （0x8F = error，末字节 0x08 = Resource Error，常见于 G HUB / Logi Options+
+    /// 或上一个会话刚释放、接收器内部资源尚未复位）。这类响应**不是**「不支持」，
+    /// 隔几秒重试通常能拿到名字；所以这里最多连试 `transientRetries` 次，
+    /// 每次间隔 `transientRetryPause`。
     fileprivate static func readName(session: HIDPPSession, awake: Bool = false) -> String? {
+        let transientRetries = 3
+        let transientRetryPause: UInt32 = 1_200_000   // 1.2s，微秒
         if !awake {
             for _ in 0..<HIDPPDPISync.warmupRequests {
                 _ = session.requestOnce(0x00, HIDPPDeviceName.getFeature, [0x00, 0x05], timeout: 0.35)
             }
         }
-        guard let feat = session.requestOnce(0x00, HIDPPDeviceName.getFeature,
-                                             [0x00, 0x05], timeout: 0.4),
-              let index = HIDPPDeviceName.featureIndex(feat), index > 0 else { return nil }
-        // fn0 问名字长度（结果不参与判断，只为让设备按规范走完一次握手）。
-        _ = session.requestOnce(index, HIDPPDeviceName.getDeviceNameCount, [], timeout: 0.3)
-        guard let resp = session.requestOnce(index, HIDPPDeviceName.getDeviceName,
-                                             [0x00], timeout: 0.4) else { return nil }
-        return HIDPPDeviceName.parse(resp)
+        for attempt in 0..<transientRetries {
+            guard let feat = session.requestOnce(0x00, HIDPPDeviceName.getFeature,
+                                                 [0x00, 0x05], timeout: 0.4) else {
+                continue   // 完全无响应 = 休眠，重试没意义，直接退出
+            }
+            // 错误帧（devIdx 变 0x8F / error flag）：短暂等待后重试，不算失败到底。
+            if HIDPPDeviceName.isErrorFrame(feat) {
+                if attempt + 1 < transientRetries {
+                    usleep(transientRetryPause)
+                    continue
+                }
+                return nil
+            }
+            guard let index = HIDPPDeviceName.featureIndex(feat), index > 0 else {
+                return nil   // 明确返回 0 = 不支持，不重试
+            }
+            _ = session.requestOnce(index, HIDPPDeviceName.getDeviceNameCount, [], timeout: 0.3)
+            guard let resp = session.requestOnce(index, HIDPPDeviceName.getDeviceName,
+                                                 [0x00], timeout: 0.4) else { continue }
+            if let name = HIDPPDeviceName.parse(resp), !HIDPPDeviceName.isGenericName(name) {
+                return name
+            }
+            // 名字为空 / 串包：重试一次，仍失败就放弃
+            if attempt + 1 >= transientRetries { return nil }
+            usleep(transientRetryPause)
+        }
+        return nil
     }
 
     /// 独立补齐缺失的名字（拔插后 / 首次探测时接收器还在睡）。

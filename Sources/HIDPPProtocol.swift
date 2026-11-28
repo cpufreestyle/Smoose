@@ -73,6 +73,14 @@ public enum HIDPPDeviceName {
             || lowered == "unknown pointer device"
             || lowered == "logitech device"
     }
+
+    /// HID++ 错误帧识别。真机 2026-11-28 实测：接收器偶发回
+    /// `10 01 8F 00 08 08 00` —— [2]=0x8F 是 error 标志，[5]=0x08 是 Resource Error，
+    /// 常见于 G HUB / Logi Options+ 刚释放接口、接收器资源还没复位的时候。
+    /// 这种帧**不是**「不支持该特性」，隔一两秒重试通常能拿到真实名字。
+    public static func isErrorFrame(_ response: [UInt8]) -> Bool {
+        response.count >= 3 && (response[2] == 0x8F || response[1] == 0x8F)
+    }
 }
 
 public struct HIDPPDPIList: Equatable {

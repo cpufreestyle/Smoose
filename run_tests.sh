@@ -1699,6 +1699,13 @@ require(HIDPPDeviceName.parse([0x11, 0x01, 0x03, 0x18, 0x00]) == nil,
         "H43o 空名字必须返回 nil，不能返回空串")
 require(HIDPPDeviceName.parse([0x11, 0x01, 0x03, 0x28] + Array("X".utf8)) == nil,
         "H43p address 不是 getDeviceName 时必须拒绝（防止串包读错）")
+// 真机 2026-11-28 实测错误帧：`10 01 8F 00 08 08 00`
+// [2]=0x8F 是 error 标志，末字节 0x08 = Resource Error（G HUB / Logi Options+ 刚释放接口）。
+// 这种帧不是「不支持」，必须能被识别并重试。
+require(HIDPPDeviceName.isErrorFrame([0x10, 0x01, 0x8F, 0x00, 0x08, 0x08, 0x00]),
+        "H43q 真机错误帧必须被 isErrorFrame 识别")
+require(!HIDPPDeviceName.isErrorFrame(h43FeatResp),
+        "H43r 正常响应不得被误判为错误帧")
 
 if failures == 0 { print("H-OK") } else { exit(1) }
 HSWIFT
