@@ -201,6 +201,48 @@ struct GameDeviceInfo: Identifiable, Equatable {
     }
 }
 
+// MARK: - 接收器 → 真实硬件名（2026-11-28）
+//
+// 用户反馈：游戏页「设备参数（硬件实读）」里罗技那一行显示 "USB Receiver"，
+// 看不出接的是哪只鼠标。实测本机是 G502 X。
+//
+// 罗技接收器在 IORegistry 里的 `Product` 恒为 "USB Receiver"（硬件写死），
+// 真实型号只在接收器的 HID++ 特性 0x0005 里。读取由 HIDPPNameReader 负责
+// （在 LogitechHIDPP.swift，平台相关）；本文件只做纯逻辑的关联与展示，
+// harness 可脱离硬件直接断言。
+//
+// 关联依据：鼠标服务（PointerController 枚举）与接收器 HID++ 控制接口
+// 共享同一个 LocationID（本机都是 0x01100000），用它做 key 不会张冠李戴。
+enum HardwareNameResolver {
+    /// 名字展示：真实硬件名优先；读不到时回退到系统 Product 名。
+    static func resolve(receiverNames: [UInt32: String],
+                        locationID: UInt32,
+                        fallbackName: String) -> String {
+        guard let name = receiverNames[locationID] else { return fallbackName }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isGenericReceiverName(trimmed) else { return fallbackName }
+        return trimmed
+    }
+
+    /// 系统给接收器的通用名。拿到这种名字说明读到的还是接收器，不是真实鼠标。
+    static func isGenericReceiverName(_ name: String) -> Bool {
+        HIDPPDeviceName.isGenericName(name)
+    }
+
+    /// 一行标题：真实名优先；同名行仍追加 PID / USB 位置消歧。
+    static func displayTitle(receiverNames: [UInt32: String],
+                             name: String,
+                             productID: UInt32,
+                             locationID: UInt32,
+                             ambiguous: Bool) -> String {
+        let real = resolve(receiverNames: receiverNames,
+                           locationID: locationID,
+                           fallbackName: name)
+        return DeviceLabel.disambiguate(real, productID: productID,
+                                        locationID: locationID, ambiguous: ambiguous)
+    }
+}
+
 /// 从 IORegistry 读上报间隔。
 ///
 /// 注意 `ReportInterval` **只能从 IORegistry 读**：2026-11-02 实测
@@ -360,6 +402,10 @@ final class GamePerfProbe: ObservableObject {
 
     // 设备
     @Published private(set) var devices: [GameDeviceInfo] = []
+    /// 接收器解析出的真实硬件名：key = locationID，value = 鼠标型号（如 "G502 X LIGHTSPEE"）。
+    @Published private(set) var hardwareNames: [UInt32: String] = [:]
+    /// 注入的真实名提供者。真实运行时由 LogitechHIDPP 提供，harness 可注入假数据。
+    var hardwareNameSource: () -> [UInt32: String] = { [:] }
     // 指针
     @Published private(set) var pointerRateHz: Double = 0
     @Published private(set) var pointerJitterP50Ms: Double = 0
@@ -581,6 +627,10 @@ final class GamePerfProbe: ObservableObject {
 
     /// 设备列表变了才重读 IORegistry（IORegistry 查询不便宜，不能每秒扫）
     private func refreshDevices() {
+        let newNames = hardwareNameSource()
+        if newNames != hardwareNames {
+            hardwareNames = newNames
+        }
         let refs = deviceSource()
         let sig = refs.map { String($0.registryID) }.sorted().joined(separator: ",")
         guard sig != lastDeviceSignature else { return }

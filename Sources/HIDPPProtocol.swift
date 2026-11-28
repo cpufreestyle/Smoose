@@ -28,6 +28,53 @@ public enum HIDPPDPICommand {
     public static let getFeature: UInt8 = 0x08   // root feature (index 0), fn0
 }
 
+// MARK: - HID++ 2.0 / 0x0005 (Device Name) 纯函数
+//
+// 罗技 unifying/Lightspeed 接收器在 IORegistry 里的 `Product` 恒为 "USB Receiver"，
+// 真实鼠标型号只在接收器的 HID++ 特性 0x0005 里。2026-11-28 真机实测：
+// 对 PID 0xC547 的 0xFF00 接口发 GET_FEATURE(0x0005) 得到 index 3，
+// 再发 GET_DEVICE_NAME(index, fn1, 0x00) 读回 "G502 X LIGHTSPEE"。
+//
+// 报文布局：响应 [0]=0x11 reportID, [1]=deviceIndex, [2]=subId, [3]=address,
+// [4...]=parameters；名字是 ASCII，0x00 结束或填满剩余字节。
+public enum HIDPPDeviceName {
+    public static let featureID: UInt16 = 0x0005
+    public static let getFeature: UInt8 = 0x08
+    public static let getDeviceNameCount: UInt8 = 0x08
+    public static let getDeviceName: UInt8 = 0x18
+
+    /// 从 GET_FEATURE(0x0005) 的响应中读 feature index。0 = 不支持该特性。
+    public static func featureIndex(_ response: [UInt8]) -> UInt8? {
+        guard response.count >= 5,
+              response[0] == 0x11, response[2] == 0x00,
+              response[3] == getFeature else { return nil }
+        return response[4]
+    }
+
+    /// 从 GET_DEVICE_NAME 的响应中解析名字。返回 nil 表示报文不合法或名字为空。
+    public static func parse(_ response: [UInt8]) -> String? {
+        guard response.count >= 5,
+              response[0] == 0x11,
+              response[3] == getDeviceName else { return nil }
+        let bytes = Array(response[4...]).prefix(while: { $0 != 0 })
+        guard !bytes.isEmpty else { return nil }
+        let name = String(bytes: bytes, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let name, !name.isEmpty else { return nil }
+        return name
+    }
+
+    /// 系统给接收器 / 未知设备的通用名。读到这种名字说明拿到的还是接收器本身，
+    /// 不是真实鼠标，展示时应当回退而不是当成型号。
+    public static func isGenericName(_ name: String) -> Bool {
+        let lowered = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lowered == "usb receiver"
+            || lowered == "usb hid device"
+            || lowered == "unknown pointer device"
+            || lowered == "logitech device"
+    }
+}
+
 public struct HIDPPDPIList: Equatable {
     public let sensorIndex: Int
     public let values: [Int]

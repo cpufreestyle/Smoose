@@ -129,7 +129,7 @@ Apple Development 证书（默认路径）→ ③ ad-hoc 并打印警告。
 ### 一键验证（harness）
 
 ```bash
-./run_tests.sh                                        # 离线，PASS=109 FAIL=0
+./run_tests.sh                                        # 离线，PASS=111 FAIL=0
 SMOOSE_SWIFT_EXTRA=-disable-sandbox ./run_tests.sh    # 受限环境（CI / agent 沙箱）
 ```
 
@@ -156,7 +156,7 @@ SMOOSE_SWIFT_EXTRA=-disable-sandbox ./run_tests.sh    # 受限环境（CI / agen
 | **V / V_W / V_LC / V_MUT** | **设备级滚动类型识别与拔插归属（20 项）**：设备键形态 / 能力分类与合并 / 三层判定与退化不变式 / 旧配置解码 / 判定参与签名 / 在线设备归属与同时间裁决 / 接线守卫；`V_LC` 守退出收尾，`V_MUT_disconnected`、`V_MUT_tiebreak` 抓变异 |
 | **S40** | **设备插拔与设备表刷新**：`IOHIDManager` 必须挂到在跑的 run loop（否则插拔回调永不派发）、设备表 `@Published`、行视图订阅 |
 
-（上表是主要阶段；完整执行顺序以 `run_tests.sh` 输出的 `== X:` 为准，当前 `PASS=109 FAIL=0`。）
+（上表是主要阶段；完整执行顺序以 `run_tests.sh` 输出的 `== X:` 为准，当前 `PASS=111 FAIL=0`。）
 
 改引擎 / 持久化 / 自动更新 / **指针加速度**代码后必须跑一遍，全部 PASS 才算完成。
 契约与断言清单见 [SPEC.md](SPEC.md)；关键坑与真机验证记录见 [HANDOFF.md](HANDOFF.md)。

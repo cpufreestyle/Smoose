@@ -1629,6 +1629,77 @@ require(DeviceLabel.disambiguate("USB Receiver", productID: 0, locationID: 51380
 require(DeviceLabel.disambiguate("USB Receiver", productID: 0, locationID: 0, ambiguous: true) == "USB Receiver",
         "H42g PID 与位置都没有时只能原名，不能编一个假标识")
 
+// ---- H43 接收器 → 真实硬件名（2026-11-28）----
+// 背景：用户看到「游戏」页「设备参数（硬件实读）」里罗技那行写着 "USB Receiver"，
+// 问「能不能都显示实际硬件」。罗技接收器在 IORegistry 的 Product 里写死 "USB Receiver"，
+// 真实型号（G502 X LIGHTSPEE）只在接收器的 HID++ 特性 0x0005 里。
+// 关联键用 LocationID：鼠标服务与接收器 HID++ 控制接口共享同一个 LocationID
+// （本机都是 0x01100000），不会张冠李戴。
+// 下面测的是纯逻辑（不碰硬件），harness 可离线断言。
+require(HardwareNameResolver.resolve(receiverNames: [0x01100000: "G502 X LIGHTSPEE"],
+                                      locationID: 0x01100000,
+                                      fallbackName: "USB Receiver") == "G502 X LIGHTSPEE",
+        "H43a 读到真实名时必须用真实硬件名")
+require(HardwareNameResolver.resolve(receiverNames: [:],
+                                      locationID: 0x01100000,
+                                      fallbackName: "USB Receiver") == "USB Receiver",
+        "H43b 没读到名字时必须回退到系统 Product 名")
+require(HardwareNameResolver.resolve(receiverNames: [0x09999999: "别的鼠标"],
+                                      locationID: 0x01100000,
+                                      fallbackName: "USB Receiver") == "USB Receiver",
+        "H43c LocationID 对不上时不得套用别的设备的名字")
+require(HardwareNameResolver.resolve(receiverNames: [0x01100000: "   "],
+                                      locationID: 0x01100000,
+                                      fallbackName: "USB Receiver") == "USB Receiver",
+        "H43d 空白名必须回退，不能显示空白")
+require(HardwareNameResolver.resolve(receiverNames: [0x01100000: "USB Receiver"],
+                                      locationID: 0x01100000,
+                                      fallbackName: "USB Receiver") == "USB Receiver",
+        "H43e 读到的还是接收器通用名时必须回退（等于没读到）")
+require(HardwareNameResolver.isGenericReceiverName("usb receiver"),
+        "H43f 通用名判定必须大小写不敏感")
+require(!HardwareNameResolver.isGenericReceiverName("G502 X LIGHTSPEE"),
+        "H43g 真实型号不能被当成通用名")
+require(HardwareNameResolver.displayTitle(receiverNames: [0x01100000: "G502 X LIGHTSPEE"],
+                                          name: "USB Receiver", productID: 50503,
+                                          locationID: 0x01100000, ambiguous: false)
+        == "G502 X LIGHTSPEE",
+        "H43h 展示标题优先用真实名")
+require(HardwareNameResolver.displayTitle(receiverNames: [0x01100000: "G502 X LIGHTSPEE"],
+                                          name: "USB Receiver", productID: 50503,
+                                          locationID: 0x01100000, ambiguous: true)
+        == "G502 X LIGHTSPEE（PID 50503）",
+        "H43i 同名行仍要追加 PID 消歧后缀")
+require(HardwareNameResolver.displayTitle(receiverNames: [:],
+                                          name: "USB Receiver", productID: 50503,
+                                          locationID: 0x01100000, ambiguous: true)
+        == "USB Receiver（PID 50503）",
+        "H43j 读不到真实名时保持旧的消歧行为")
+
+// H43k 名字必须真的进了探针的 hardwareNames（接线守卫，不是纯函数自嗨）
+let h43Probe = GamePerfProbe()
+h43Probe.deviceSource = { [] }
+h43Probe.hardwareNameSource = { [0x01100000: "G502 X LIGHTSPEE"] }
+h43Probe.recompute()
+require(h43Probe.hardwareNames[0x01100000] == "G502 X LIGHTSPEE",
+        "H43k 探针必须真的取到注入的真实硬件名")
+
+// H43l-m HID++ 0x0005 报文解析（用真机抓到的原始报文）
+// 响应布局：[0]=0x11 reportID, [1]=devIdx, [2]=请求 subId（root 恒 0）, [3]=address, [4]=featureIndex
+let h43FeatResp: [UInt8] = [0x11, 0x01, 0x00, 0x08, 0x03, 0x00]
+require(HIDPPDeviceName.featureIndex(h43FeatResp) == 3,
+        "H43l GET_FEATURE(0x0005) 响应必须读出 feature index")
+require(HIDPPDeviceName.featureIndex([0x11, 0x01, 0x00, 0x08, 0x00]) == 0,
+        "H43m feature index 为 0 表示不支持，必须原样返回 0")
+let h43NameResp: [UInt8] = [0x11, 0x01, 0x03, 0x18] +
+    Array("G502 X LIGHTSPEE".utf8) + [0x00]
+require(HIDPPDeviceName.parse(h43NameResp) == "G502 X LIGHTSPEE",
+        "H43n 必须能从 GET_DEVICE_NAME 响应解析出硬件名")
+require(HIDPPDeviceName.parse([0x11, 0x01, 0x03, 0x18, 0x00]) == nil,
+        "H43o 空名字必须返回 nil，不能返回空串")
+require(HIDPPDeviceName.parse([0x11, 0x01, 0x03, 0x28] + Array("X".utf8)) == nil,
+        "H43p address 不是 getDeviceName 时必须拒绝（防止串包读错）")
+
 if failures == 0 { print("H-OK") } else { exit(1) }
 HSWIFT
 if "$SWIFTC" $SMOOSE_SWIFT_EXTRA -Onone -sdk "$SDK" -target arm64-apple-macos14.0 -I Sources -o "$WORK/h" \
@@ -1662,6 +1733,60 @@ SMOOSE_H_REAL="/Applications/Smoose.app" "$HMA/Contents/MacOS/h" 2>&1)" || HRC2=
   if [ -z "$HFAILS" ]; then ok "H 安全加固（https 强制 / Team ID / sha256 / 按拒因断言 + Mach-O 前置）"; else bad "H $HFAILS"; fi
 else
   bad "H 编译失败$(tail -3 "$WORK/h.log")"
+fi
+
+# ---- H43_MUT: 真实硬件名逻辑的负例变异（2026-11-28）----
+# 新断言必须证明自己会变红，否则等于装饰。两趟各自先确认 MUTANT 真的注入。
+/bin/mkdir -p "$WORK/h43mut"
+H43COMPILE() {  # $1=变异源码目录 $2=输出
+  "$SWIFTC" $SMOOSE_SWIFT_EXTRA -Onone -sdk "$SDK" -target arm64-apple-macos14.0 -I Sources -o "$2" \
+    Sources/Model.swift Sources/Actions.swift Sources/ScrollAxis.swift Sources/PointerController.swift \
+    Sources/ScrollPhases.swift \
+    Sources/ScrollEngine.swift Sources/DeviceAttribution.swift Sources/UpdateModel.swift Sources/Updater.swift Sources/Views.swift Sources/HelpText.swift Sources/SettingsLauncher.swift \
+    Sources/App.swift Sources/CursorZoom.swift Sources/LogitechHIDPP.swift "$1/HIDPPProtocol.swift" "$1/GamePerf.swift" \
+    Sources/TouchEvents.c "$WORK/main.swift"
+}
+
+# M1：真实名字读到了也不用（恒回退系统名）→ H43a / H43h 必须红
+/bin/cp Sources/HIDPPProtocol.swift "$WORK/h43mut/HIDPPProtocol.swift"
+/usr/bin/sed 's|^        return trimmed$|        return fallbackName // MUTANT|' \
+    Sources/GamePerf.swift > "$WORK/h43mut/GamePerf.swift"
+if ! /usr/bin/grep -q 'MUTANT' "$WORK/h43mut/GamePerf.swift"; then
+  bad "H43_MUT 变异注入失败（前置没造出来，不能算验证过）"
+elif H43COMPILE "$WORK/h43mut" "$WORK/h43m1" 2>"$WORK/h43m1.log"; then
+  H43M1RC=0
+  H43M1OUT="$(SMOOSE_H_ADHOC="$HADHOC" SMOOSE_H_TAMPER="$HTAMPER" \
+SMOOSE_H_REAL="/Applications/Smoose.app" "$WORK/h43m1" 2>&1)" || H43M1RC=$?
+  H43M1MISSES=""
+  for CASE in H43a H43h; do
+    /bin/echo "$H43M1OUT" | grep -q "^FAIL $CASE" || H43M1MISSES="$H43M1MISSES $CASE"
+  done
+  if [ "$H43M1RC" = "0" ] || [ -n "$H43M1MISSES" ]; then
+    bad "H43_MUT 丢掉真实名没被抓红(rc=$H43M1RC 漏报:$H43M1MISSES)"
+  else
+    ok "H43_MUT 变异验证（丢掉真实名会被 H43a/H43h 抓红）"
+  fi
+else
+  bad "H43_MUT 编译失败$(tail -3 "$WORK/h43m1.log")"
+fi
+
+# M2：报文解析不校验 address（串包也会当成名字）→ H43p 必须红
+/bin/cp Sources/GamePerf.swift "$WORK/h43mut/GamePerf.swift"
+/usr/bin/sed 's|^              response\[3\] == getDeviceName else { return nil }$|              true else { return nil } // MUTANT|' \
+    Sources/HIDPPProtocol.swift > "$WORK/h43mut/HIDPPProtocol.swift"
+if ! /usr/bin/grep -q 'MUTANT' "$WORK/h43mut/HIDPPProtocol.swift"; then
+  bad "H43_MUT2 变异注入失败（前置没造出来，不能算验证过）"
+elif H43COMPILE "$WORK/h43mut" "$WORK/h43m2" 2>"$WORK/h43m2.log"; then
+  H43M2RC=0
+  H43M2OUT="$(SMOOSE_H_ADHOC="$HADHOC" SMOOSE_H_TAMPER="$HTAMPER" \
+SMOOSE_H_REAL="/Applications/Smoose.app" "$WORK/h43m2" 2>&1)" || H43M2RC=$?
+  if [ "$H43M2RC" = "0" ] || ! /bin/echo "$H43M2OUT" | grep -q "^FAIL H43p"; then
+    bad "H43_MUT2 不校验 address 没被抓红(rc=$H43M2RC)"
+  else
+    ok "H43_MUT2 变异验证（不校验 address 会被 H43p 抓红）"
+  fi
+else
+  bad "H43_MUT2 编译失败$(tail -3 "$WORK/h43m2.log")"
 fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
@@ -2595,7 +2720,7 @@ NHANDLE="$(/usr/bin/sed -n '/^    private func handleSyncReading/,/^    private 
 /bin/echo "$NHSRC" | /usr/bin/grep -qF 'HIDPPDPISync.hardwareStatus(dpi)' || NWFAILS="$NWFAILS NW2"
 /bin/echo "$NHSRC" | /usr/bin/grep -qF 'HIDPPDPISync.failureStatus(' || NWFAILS="$NWFAILS NW3"
 /bin/echo "$NHSRC" | /usr/bin/grep -qF 'HIDPPDPISync.badge(watching: true)' || NWFAILS="$NWFAILS NW4"
-/bin/echo "$NHSRC" | /usr/bin/grep -qF 'let want = windowVisible && dpiPageVisible && !isWriting && probeInfo != nil' || NWFAILS="$NWFAILS NW5"
+/bin/echo "$NHSRC" | /usr/bin/grep -qF 'let want = windowVisible && dpiPageVisible && !isWriting && !isReadingNames && probeInfo != nil' || NWFAILS="$NWFAILS NW5"
 # 「App 失活就暂停」是错的：硬件 DPI 键恰恰在 Smoose 不是前台时按。
 /bin/echo "$NHSRC" | /usr/bin/grep -qF 'appActive' && NWFAILS="$NWFAILS NW5B"
 /bin/echo "$NHSRC" | /usr/bin/grep -qF 'adoptCurrentDPI(dpi, info: info)' || NWFAILS="$NWFAILS NW6"

@@ -985,8 +985,10 @@ struct GamePerfTab: View {
                     ForEach(probe.devices) { d in
                         // 两个罗技接收器的 Product 都叫 "USB Receiver"，列表会出现两行同名。
                         // 同名时追加 PID / USB 位置，用户才看得出这不是重复（2026-11-10）。
-                        let title = DeviceLabel.disambiguate(
-                            d.name,
+                        // 2026-11-28：罗技接收器读到了 HID++ 0x0005 真实型号时优先显示真实硬件名。
+                        let title = HardwareNameResolver.displayTitle(
+                            receiverNames: probe.hardwareNames,
+                            name: d.name,
                             productID: d.productID,
                             locationID: d.locationID,
                             ambiguous: DeviceLabel.hasSameNameSibling(name: d.name,

@@ -61,6 +61,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                              productID: $0.productID)
             }
         }
+        // 游戏页要显示鼠标真实型号（罗技接收器在 IORegistry 里只叫 "USB Receiver"）。
+        // 名字由 HID++ 0x0005 读出并缓存在 HIDPPNameCache；这里只读缓存，
+        // 不能每秒去问硬件（HID++ 一次握手要几百毫秒，会卡住 1 Hz 的统计线程）。
+        GamePerfProbe.shared.hardwareNameSource = {
+            HIDPPNameCache.shared.names
+        }
         GamePerfProbe.shared.start()
         refreshActiveApp()
         NSWorkspace.shared.notificationCenter.addObserver(

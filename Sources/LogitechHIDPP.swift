@@ -275,9 +275,12 @@ private enum HIDPPProbe {
 
         var sawUnsupported = false
         var sawDevice = false
+        var success: HIDPPProbeInfo?
+        var names: [UInt32: String] = [:]
         for dev in candidates {
             let pid = UInt16(truncatingIfNeeded:
                 (IOHIDDeviceGetProperty(dev, kIOHIDProductIDKey as CFString) as? NSNumber)?.uint64Value ?? 0)
+            let locationID = (IOHIDDeviceGetProperty(dev, "LocationID" as CFString) as? NSNumber)?.uint32Value ?? 0
             guard IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeSeizeDevice)) == kIOReturnSuccess else {
                 continue
             }
@@ -286,7 +289,17 @@ private enum HIDPPProbe {
             s.start()
             defer { s.close() }
 
-            guard let feat = s.request(0x00, HIDPPDPICommand.getFeature, [0x22, 0x01]), feat.count >= 5 else {
+            // 第一个请求同时起「唤醒接收器」的作用：后面的名字读取不必再各自预热。
+            let feat = s.request(0x00, HIDPPDPICommand.getFeature, [0x22, 0x01])
+            // 顺手读真实鼠标型号（0x0005）。用户反馈游戏页只看到 "USB Receiver"，
+            // 系统 Product 字段是接收器写死的，真实型号只有这里能拿到。
+            if locationID != 0,
+               let name = HIDPPNameReader.readName(session: s, awake: true) {
+                names[locationID] = name
+            }
+            if success != nil { continue }   // 已找到 DPI 能力，这一步只为补齐名字
+
+            guard let feat, feat.count >= 5 else {
                 continue
             }
             let index = feat[4]
@@ -297,9 +310,13 @@ private enum HIDPPProbe {
             guard let curResp = s.request(index, HIDPPDPICommand.getSensorDPI, [0x00]),
                   let cur = HIDPPDPIParser.parseCurrent(Array(curResp[4...])) else { continue }
 
-            return .success(HIDPPProbeInfo(pid: pid, featureIndex: index, sensor: list.sensorIndex,
-                                           capability: list, current: cur.current,
-                                           defaultDPI: cur.defaultValue))
+            success = HIDPPProbeInfo(pid: pid, featureIndex: index, sensor: list.sensorIndex,
+                                     capability: list, current: cur.current,
+                                     defaultDPI: cur.defaultValue)
+        }
+        if !names.isEmpty { HIDPPNameCache.shared.update(names) }
+        if let success {
+            return .success(success)
         }
         if sawDevice {
             return sawUnsupported
@@ -309,6 +326,88 @@ private enum HIDPPProbe {
         return .noDevice
     }
 }
+
+// MARK: - 接收器 → 真实鼠标型号（2026-11-28）
+//
+// 需求：游戏页「设备参数（硬件实读）」里罗技接收器那一行显示 "USB Receiver"，
+// 用户看不出接的是哪只鼠标。真实型号只在接收器的 HID++ 特性 0x0005 里
+// （真机实测读出 "G502 X LIGHTSPEE"）。
+//
+// 为什么在主探测里顺便读：HID++ 接口同时只能有一条连接稳定收报文，
+// 而 DPI 探测本来就以 SeizeDevice 独占打开，读完能力再读名字最省事、也不会打架。
+// 结果缓存在 HIDPPNameCache，UI 每秒读缓存，绝不每秒去问硬件（会卡主线程）。
+
+/// 接收器真实型号缓存：key = locationID（与鼠标服务共用），value = 型号。
+/// 读失败只“不更新”，绝不覆盖已经读到的好数据；拔光设备才清空。
+final class HIDPPNameCache {
+    static let shared = HIDPPNameCache()
+    private let lock = NSLock()
+    private var storage: [UInt32: String] = [:]
+
+    var names: [UInt32: String] {
+        lock.lock(); defer { lock.unlock() }
+        return storage
+    }
+
+    func update(_ fresh: [UInt32: String]) {
+        guard !fresh.isEmpty else { return }
+        lock.lock()
+        for (k, v) in fresh { storage[k] = v }
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock(); storage.removeAll(); lock.unlock()
+    }
+}
+
+enum HIDPPNameReader {
+    /// 在一条已经打开的会话上读一次真实型号。返回 nil = 不支持 / 未响应 / 名字为空。
+    /// `awake` = true 表示这条会话刚发过别的请求，接收器已经被唤醒，可跳过预热。
+    fileprivate static func readName(session: HIDPPSession, awake: Bool = false) -> String? {
+        if !awake {
+            for _ in 0..<HIDPPDPISync.warmupRequests {
+                _ = session.requestOnce(0x00, HIDPPDeviceName.getFeature, [0x00, 0x05], timeout: 0.35)
+            }
+        }
+        guard let feat = session.requestOnce(0x00, HIDPPDeviceName.getFeature,
+                                             [0x00, 0x05], timeout: 0.4),
+              let index = HIDPPDeviceName.featureIndex(feat), index > 0 else { return nil }
+        // fn0 问名字长度（结果不参与判断，只为让设备按规范走完一次握手）。
+        _ = session.requestOnce(index, HIDPPDeviceName.getDeviceNameCount, [], timeout: 0.3)
+        guard let resp = session.requestOnce(index, HIDPPDeviceName.getDeviceName,
+                                             [0x00], timeout: 0.4) else { return nil }
+        return HIDPPDeviceName.parse(resp)
+    }
+
+    /// 独立补齐缺失的名字（拔插后 / 首次探测时接收器还在睡）。
+    /// 用非独占打开，和 App 自己的 DPI 同步长连接可以并存。
+    /// 读不到就返回空字典 —— 绝不编造名字。
+    static func readHardwareNames() -> [UInt32: String] {
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: 0x046D] as CFDictionary)
+        IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        defer { IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone)) }
+        guard let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return [:] }
+
+        var out: [UInt32: String] = [:]
+        for dev in set {
+            let page = (IOHIDDeviceGetProperty(dev, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
+            guard page == 0xFF00 else { continue }
+            let locationID = (IOHIDDeviceGetProperty(dev, "LocationID" as CFString) as? NSNumber)?.uint32Value ?? 0
+            guard locationID != 0,
+                  IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else { continue }
+            let session = HIDPPSession(dev: dev)
+            session.start()
+            defer { session.close() }
+            if let name = readName(session: session), !HIDPPDeviceName.isGenericName(name) {
+                out[locationID] = name
+            }
+        }
+        return out
+    }
+}
+
 
 private enum HIDPPWrite {
     /// 在后台线程执行「写入 → 回显 → 读回」，返回纯函数判定结果。
@@ -396,6 +495,10 @@ public final class LogitechHIDPP: ObservableObject {
     private var windowVisible = false
     private var dpiPageVisible = false
     private var isWriting = false
+    /// 正在后台补读真实型号：期间要让出连接，读完再恢复 DPI 同步。
+    private var isReadingNames = false
+    /// 补读尝试次数上限，避免接收器长期不在时无限重试。
+    private var nameReadAttempts = 0
     private var watchSession: HIDPPWatchSession?
     private var syncGeneration = 0
     private var syncFailures = 0
@@ -437,6 +540,9 @@ public final class LogitechHIDPP: ObservableObject {
                 self.selectableDPIs = []
                 self.currentDPI = 0
                 self.statusMessage = "未发现罗技外设"
+                // 罗技设备全拔了：接收器型号缓存也一并清掉，免得对插到同一 USB 口的新鼠标撒谎。
+                HIDPPNameCache.shared.clear()
+                self.nameReadAttempts = 0
                 self.updateWatch()   // 设备拔了就立刻释放 seize
             }
             return
@@ -456,6 +562,8 @@ public final class LogitechHIDPP: ObservableObject {
         DispatchQueue.main.async {
             self.devices = foundDevices
             self.isConnected = !foundDevices.isEmpty
+            // 插拔过就重置补读次数，新接收器才有机会再读名字。
+            self.nameReadAttempts = 0
             // 不再凭 usagePage 就宣称「支持 HID++ 2.0」——是否支持由真实探测决定。
             self.statusMessage = hasReceiver
                 ? "发现罗技 USB Receiver，正在探测 HID++ DPI 能力…"
@@ -521,6 +629,51 @@ public final class LogitechHIDPP: ObservableObject {
         }
         // 探测成功且页面可见 → 起同步；探测失败 → 释放已有连接。
         updateWatch()
+        // 名字可能因为接收器刚醒 / 刚插拔还没读到，补一轮。
+        refreshMissingNamesIfNeeded()
+    }
+
+    // MARK: - 真实型号补齐
+
+    /// 当前还缺名字的接收器数量（按 0xFF00 控制接口的 LocationID 统计）。
+    /// 只看控制接口：只有它才对应一只真实的无线鼠标。
+    private func missingNameReceiverCount() -> Int {
+        guard let manager = hidManager,
+              let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return 0 }
+        let cached = HIDPPNameCache.shared.names
+        var missing = 0
+        for dev in set {
+            let page = (IOHIDDeviceGetProperty(dev, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
+            guard page == 0xFF00 else { continue }
+            let loc = (IOHIDDeviceGetProperty(dev, "LocationID" as CFString) as? NSNumber)?.uint32Value ?? 0
+            guard loc != 0 else { continue }
+            if cached[loc] == nil { missing += 1 }
+        }
+        return missing
+    }
+
+    /// 有接收器还没读到名字时，后台补一轮；读不到就隔 3 秒再试，最多 6 次。
+    /// 读的时候先让出 DPI 长连接（与写入同一套门禁），避免两条会话互抢报文。
+    private func refreshMissingNamesIfNeeded() {
+        guard !isReadingNames, nameReadAttempts < 6 else { return }
+        guard missingNameReceiverCount() > 0 else { return }
+        nameReadAttempts += 1
+        isReadingNames = true
+        updateWatch()
+        queue.async { [weak self] in
+            let names = HIDPPNameReader.readHardwareNames()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                HIDPPNameCache.shared.update(names)
+                self.isReadingNames = false
+                self.updateWatch()
+                if names.isEmpty {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                        self?.refreshMissingNamesIfNeeded()
+                    }
+                }
+            }
+        }
     }
 
     /// 只有通过真实探测拿到能力才允许写入；写入后必须读回确认。
@@ -572,7 +725,7 @@ public final class LogitechHIDPP: ObservableObject {
     /// 不含「App 是否前台」：用户按鼠标 DPI 键时 Smoose 通常不是前台。
     /// 条件不成立立刻关掉连接，让 App 自己的写入/探测能拿到独占访问。
     private func updateWatch() {
-        let want = windowVisible && dpiPageVisible && !isWriting && probeInfo != nil
+        let want = windowVisible && dpiPageVisible && !isWriting && !isReadingNames && probeInfo != nil
         if want {
             guard watchSession == nil, let info = probeInfo else { return }
             syncGeneration += 1

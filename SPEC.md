@@ -1658,3 +1658,46 @@ Firefox / Arc / Brave）→「浏览器」；终端与编辑器（Terminal / iTe
 **修订的过期数字**：HANDOFF §1「源码 14 个文件」与「版本源 latest = v1.4.3」；
 README / SPEC 里的 `PASS=104`；README 编译单元清单补 `DeviceAttribution.swift`。
 历史轮次段落中的旧 PASS 数属于当时快照，保留不改。
+
+## 51. 设备参数显示真实硬件型号（2026-11-28）
+
+用户反馈「游戏」页「设备参数（硬件实读）」里罗技那一行写着 `USB Receiver`，问「能不能都显示实际硬件」。
+
+**根因**：这一行来自 `PointerController` 枚举到的 IOHID 服务，名字是服务的 `Product` 属性。
+罗技 Unifying / Lightspeed 接收器把这个字段写死成 `USB Receiver`，真实鼠标型号不在 USB 描述符里；
+直连 USB 的外设（本机 SteelSeries `Rival Gaming Mouse`）本来就是真名，所以只有接收器这一行是假的。
+
+**数据来源**：接收器的 HID++ 2.0 特性 `0x0005`（Device Name）。
+真机取证：对 PID `0xC547` 的 `0xFF00` 控制接口发 `GET_FEATURE(0x0005)` 得 `featureIndex=3`，
+再发 `GET_DEVICE_NAME` 读回 ASCII `G502 X LIGHTSPEE`（16 字节填满，无 `\0` 结尾）。
+
+**关联键**：鼠标服务与接收器的 HID++ 控制接口共享同一个 `LocationID`
+（本机都是 `0x01100000`）。用它把名字挂回正确的行，绝不按 PID 猜——两个罗技接收器的 PID 可以完全相同。
+
+**实现分层**（保持 harness 可离线断言）：
+
+- `HIDPPProtocol.swift` 里的 `HIDPPDeviceName` 是纯函数：`featureIndex(_:)` / `parse(_:)` / `isGenericName(_:)`。
+  响应布局 `[0]=0x11 [1]=devIdx [2]=请求 subId [3]=address [4...]=参数`；`parse` 必须校验 `address == 0x18`，
+  否则串包会被当成名字（`H43p`）。
+- `LogitechHIDPP.swift` 里的 `HIDPPNameCache` 缓存 `LocationID → 型号`；UI 每秒只读缓存，
+  **不能**每秒去问硬件（一次 HID++ 握手 + 预热要几百毫秒，会卡住 1 Hz 统计线程）。
+- `HIDPPProbe.run()` 在以 `SeizeDevice` 独占打开、刚发完 DPI 能力查询（此刻接收器已被唤醒）后，
+  顺手读一次 `0x0005`；同时把候选设备的循环改成「读完名字再决定是否继续」，所以多接收器也能各拿到名字。
+- `refreshMissingNamesIfNeeded()` 兜底：接收器刚插拔 / 首次探测时仍在休眠会导致读不到，
+  App 用非独占连接补读，失败隔 3 秒重试，上限 6 次；补读期间让出 DPI 长连接（`isReadingNames` 进同一道门禁）。
+- `GamePerf.swift` 的 `HardwareNameResolver.resolve/displayTitle` 是纯逻辑：真实名优先，
+  读不到 / 空串 / 仍是通用名（`USB Receiver` 等）一律回退系统名，绝不编造。
+- `GamePerfProbe.hardwareNameSource` 注入缓存读取；`Views.swift` 的游戏页用 `displayTitle` 出标题。
+- 罗技设备全部拔出时清空缓存，避免同一 USB 口换鼠标后继续显示旧型号。
+
+**真机验收**：部署后打开 `smoose://settings?tab=game`，只读 AX 文本导出显示
+`G502 X LIGHTSPEE` / `Rival Gaming Mouse` / `G915 TKL` / `Apple Internal Keyboard / Trackpad（内置）` 四行，
+罗技那一行不再是 `USB Receiver`。
+
+**harness**：H43a–H43p 覆盖真实名优先、未读到回退、LocationID 不匹配、空白名、通用名、
+大小写、标题拼接与 `0x0005` 报文解析；`H43k` 验证探针真的取到注入的名字。
+`H43_MUT`（恒回退系统名）要求 `H43a/H43h` 变红，`H43_MUT2`（`parse` 不校验 address）要求 `H43p` 变红。
+全量 `PASS=111 FAIL=0`。
+
+**边界**：只有罗技 HID++ 接收器有这条路。其它厂商的接收器若不支持或名字本身为空，继续显示系统 `Product` 名，
+这是刻意保留的回退，不是漏做。
