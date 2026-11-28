@@ -7,6 +7,7 @@
 > 本文档面向接手维护的开发者，记录架构、能力、关键坑、构建方式与未决项。
 >
 > **2026-11-28 第四十三轮（用户「能不能都显示实际硬件」→ 罗技接收器显示真实鼠标型号；PASS=111 FAIL=0，未发版）**：
+> **2026-11-28 追加**：部署后复测时接收器进入 HID++ 错误态 `10 01 8F 00 08 08 00`（0x8F=error，末字节 0x08=Resource Error，G HUB / Logi Options+ 释放接口后的瞬时状态），所有请求都回错误帧，DPI 探测同样失败。`HIDPPDeviceName.isErrorFrame` + `readName` 3 次 1.2s 重试已落地（H43q/H43r），但**软件侧无法把接收器从 Resource Error 拉回来**，需要物理拔插接收器或重启 Mac；恢复后 UI 会自动显示真实型号（缓存 + 重试链路已就绪）。
 > 用户截图：游戏页「设备参数（硬件实读）」里罗技那行写 `USB Receiver`，看不出接的是哪只鼠标。
 > **根因**：该名字来自 IOHID 服务的 `Product` 字段，罗技接收器把它写死成 `USB Receiver`，
 > 真实型号不在 USB 描述符里；直连 USB 的外设（SteelSeries `Rival Gaming Mouse`）本来就是真名。
