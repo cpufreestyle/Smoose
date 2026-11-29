@@ -6,7 +6,7 @@
 >
 > 本文档面向接手维护的开发者，记录架构、能力、关键坑、构建方式与未决项。
 >
-> **2026-11-29 第四十五轮（用户「读取交接 继续」→ 接收器恢复后自动回填真实型号；PASS=115 FAIL=0，已部署，未发版）**：
+> **2026-11-29 第四十五轮（用户「读取交接 继续」→ 接收器恢复后自动回填真实型号；PASS=115 FAIL=0，**已发版 v1.5.1**）**：
 > 起点是第四十四轮记下的已知限制：**接收器从 HID++ Resource Error 恢复后，正在运行的 App 不会自动重探**，
 > 游戏页会一直停在 `USB Receiver`，必须重启 Smoose 或点「刷新」。本轮把它做成自动恢复。
 > **根因**：补读循环只有「3 秒 × 6 次」的快速重试，失败到底就彻底放弃；
@@ -42,9 +42,27 @@
 > **边界**：Resource Error 那一帧本轮**没能在真机上复现**（接收器当前健康），
 > 所以「错误帧 → 自动回填」的端到端行为由纯逻辑断言 + 接线守卫 + 变异验证守住，**不是现场跑出来的**；
 > 且慢速档是 60 秒一次，接收器恢复后最长要等一分钟才回填名字。
-> **本轮未发版、未改版本号**；线上仍是 v1.5.0。
+> **本轮未改版本号（先合代码）／随后经用户确认已发 v1.5.1** —— 详见本条末尾「发版」段。
 > 下一轮建议：发 v1.5.1 —— 自 v1.5.0（11-14）以来累计了不少未发布改动
 > （可用性改造 / 每应用模板修复 / 后台监听退出修复 / 真实硬件名 + 本轮自动回填）。
+>
+> **第四十五轮发版 v1.5.1（用户确认后执行）**：
+> ① `Resources/Info.plist` 1.5.0/14 → **1.5.1/15**；
+> ② `SMOOSE_SWIFT_EXTRA=-disable-sandbox ./scripts/release.sh`（不带 `--github`）打出
+> `dist/Smoose-1.5.1.zip`（**1,251,194 字节** / `sha256:bc287b63cb868afa7f84f9ca8a11daba68c69bccdb73bee8a58a5e0521449691`），
+> 脚本自检通过（顶层 `Smoose.app` / bundle id `app.smoose.macos` / `codesign --verify --deep` / TeamID 非 ad-hoc）；
+> ③ 先用 REST POST 建 Release `v1.5.1`（**手写变更说明**：滚动距离守恒、斜向锁定、每应用模板保留全局设置、
+> 首屏状态条 / 一键诊断 / 简易-高级模式、真实硬件名 + 自动回填、插拔刷新修复），再 `scripts/publish.sh`
+> 上传 asset（脚本复用已存在的 Release id，不重复建），末尾以 `GET /releases/latest` 闭环核对
+> tag / asset / digest / size 四项一致，并回填 `dist/Smoose-1.5.1.json` 的 url + sha256。
+> ④ **独立复核**（不信脚本自检）：从线上下载 asset → sha256 `bc287b63…9691` 与产出端一致 →
+> zip 顶层 `Smoose.app` / `1.5.1` / build `15` / bundle id `app.smoose.macos` →
+> `codesign --verify --deep --strict` 通过 / `TeamIdentifier=6U2DQJ6Z2N` →
+> 把**这个线上包**原样 ditto 到 `/Applications/Smoose.app`（Mach-O sha256 `094f24310f18347df9d501339b3d774d943762501a3c08814bd9f1ef9c5c92a1`）
+> 并重启（pid 9704），TCC `kTCCServiceAccessibility|app.smoose.macos|2` 保留；游戏页 OCR 仍读出 `G502 X LIGHTSPEE`。
+> ⑤ 旧包备份 `docs/backups/Smoose.app.prev-1.5.0-20261129_*.app`；本轮又把备份压回 2 个，
+> 其余 4 个（含本次会话中间产物）`mv` 到 `~/.Trash/smoose-cleanup-20261129/`（附 `MANIFEST.txt`，可整体拖回）。
+> ⚠️ 发布后**不要再跑 `release.sh`** 重打 1.5.1 的包（编译时间戳会让字节变化、与线上 digest 不一致）。
 >
 > **2026-11-29 第四十四轮（用户「更新交接」→ 文档对齐实况；PASS=111 FAIL=0，未发版，未改源码）**：
 > 本轮只做「交接文档 ↔ 当前源码 / 本机 / 线上」对齐，所有数字重新取证，不沿用旧值。

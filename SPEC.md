@@ -1774,3 +1774,15 @@ README / SPEC 里的 `PASS=104`；README 编译单元清单补 `DeviceAttributio
 Mach-O sha256 `f0c921dc4d38276ff301323f866e7bef41b6bf83690bcb1988e99122d334062d`，
 `codesign --verify --deep --strict` 通过、`TeamIdentifier=6U2DQJ6Z2N`、pid 98400、
 TCC `kTCCServiceAccessibility|app.smoose.macos|2` 保留。未发版。
+
+### 53.7 发版 v1.5.1（2026-11-29）
+
+- `Resources/Info.plist` 1.5.0/14 → **1.5.1/15**；
+- `scripts/release.sh`（不带 `--github`）打出 `dist/Smoose-1.5.1.zip`
+  （1,251,194 字节 / `sha256:bc287b63cb868afa7f84f9ca8a11daba68c69bccdb73bee8a58a5e0521449691`）；
+- 先 REST POST 建 Release `v1.5.1`（手写变更说明），再 `scripts/publish.sh` 上传 asset
+  （脚本复用已有 Release id），末尾以 `GET /releases/latest` 闭环核对 tag / asset / digest / size；
+- 独立复核：线上下载的 asset sha256 与产出端一致、zip 顶层 `Smoose.app` / 1.5.1 / build 15 /
+  bundle id `app.smoose.macos` / `codesign --verify --deep --strict` 通过 / `TeamIdentifier=6U2DQJ6Z2N`；
+- 该线上包原样部署到 `/Applications/Smoose.app`（Mach-O sha256 `094f2431…5c92a1`），pid 9704，
+  TCC `kTCCServiceAccessibility|app.smoose.macos|2` 保留；游戏页 OCR 仍读出 `G502 X LIGHTSPEE`。
