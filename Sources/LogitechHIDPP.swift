@@ -1217,6 +1217,44 @@ final class OnboardProfilesModel: ObservableObject {
         draft = value
     }
 
+    /// 某个档位有没有备份文件（写过一次才有）。
+    func hasBackup(sector: Int) -> Bool {
+        FileManager.default.fileExists(atPath: backupURL(sector: sector).path)
+    }
+
+    /// 从备份文件还原（写坏了在 App 里就能退回去）。
+    func restoreFromBackup(sector: Int) {
+        guard !busy else { return }
+        let url = backupURL(sector: sector)
+        guard let data = try? Data(contentsOf: url),
+              data.count == HIDPPOnboardProfile.sectorSize else {
+            statusText = "没有可用的备份（\(url.lastPathComponent)）"
+            return
+        }
+        busy = true
+        statusText = "正在从备份还原档位 \(sector)…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let profile = HIDPPOnboardProfile(raw: [UInt8](data), buttonCount: 11)
+            let verdict = HIDPPOnboard.writeProfile(sector: sector, profile: profile) ?? .writeFailed
+            let readBack = HIDPPOnboard.readProfileBytes(sector: sector)
+            DispatchQueue.main.async {
+                self.busy = false
+                self.statusText = verdict.ok ? "已从备份还原：\(verdict.reason)" : "还原失败：\(verdict.reason)"
+                if verdict.ok, let readBack {
+                    let count = self.overview?.buttonCount ?? 11
+                    self.drafts[sector] = HIDPPOnboardProfile(raw: readBack, buttonCount: count)
+                    self.draft = self.drafts[sector]
+                }
+            }
+        }
+    }
+
+    private func backupURL(sector: Int) -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("app.smoose.macos/onboard-backup", isDirectory: true)
+            .appendingPathComponent("profile-sector-\(sector).bin")
+    }
+
     /// 写回设备：备份 → 写入 → 读回校验。
     func save() {
         guard !busy else { return }

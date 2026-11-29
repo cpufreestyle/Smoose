@@ -2075,7 +2075,8 @@ struct OnboardProfilesView: View {
                 if let profile = overview.profiles.first(where: { $0.sector == model.selectedSector }) {
                     Text("名字：\(profile.name.isEmpty ? "（无名）" : profile.name)"
                          + " · DPI：\(profile.dpiValues.filter { $0 > 0 }.map(String.init).joined(separator: " / "))"
-                         + (profile.enabled ? "" : " · 该档位未启用"))
+                         + (profile.enabled ? "" : " · 该档位未启用")
+                         + (profile.sector == overview.activeProfile ? " · 当前正在使用" : ""))
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2112,12 +2113,19 @@ struct OnboardProfilesView: View {
                         }
                     }
                 }
-                Button(model.busy ? "写入中…" : "写入到鼠标（写入后自动读回校验）") { model.save() }
-                    .font(.system(size: 11))
-                    .disabled(model.busy)
+                HStack(spacing: 6) {
+                    Button(model.busy ? "写入中…" : "写入到鼠标（写入后自动读回校验）") { model.save() }
+                        .font(.system(size: 11))
+                        .disabled(model.busy)
+                    Button("还原备份内容") { model.restoreFromBackup(sector: model.selectedSector) }
+                        .font(.system(size: 10))
+                        .disabled(model.busy || !model.hasBackup(sector: model.selectedSector))
+                }
                 Text("板上内存改完在别的电脑上、没开 Smoose 时同样生效。首次写入前会把该档位的原始字节备份到 "
                      + "~/Library/Application Support/app.smoose.macos/onboard-backup/，写坏了可以照着备份还原。"
-                     + "「无动作」之外的读不懂的动作会原样保留，不会被改写。")
+                     + "「无动作」之外的读不懂的动作会原样保留，不会被改写。"
+                     + "⚠️ 鼠标可能把板载配置缓存在闪存里：写完如果按了没反应，把鼠标底部的开关拨一下（关机再开机）就会生效。"
+                     + "改动只作用于所选档位；改非当前档位要切过去才看得出效果（切换档位本版还没做）。")
                     .font(.system(size: 9))
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
