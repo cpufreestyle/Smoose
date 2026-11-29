@@ -2184,11 +2184,20 @@ struct OnboardProfilesView: View {
                 }
                 HStack(spacing: 6) {
                     Button(model.busy ? "写入中…" : "写入到鼠标（写入后自动读回校验）") { model.save() }
-                        .font(.system(size: 11))
+                        // 有没写入的改动时把按钮加粗 —— 这是用户最容易漏的一步
+                        // （2026-11-29：改完没点写入，界面看着像改好了，设备里其实没变）。
+                        .font(.system(size: 11, weight: model.pendingChangeCount > 0 ? .bold : .regular))
                         .disabled(model.busy)
                     Button("还原备份内容") { model.restoreFromBackup(sector: model.selectedSector) }
                         .font(.system(size: 10))
                         .disabled(model.busy || !model.hasBackup(sector: model.selectedSector))
+                }
+                if model.pendingChangeCount > 0 {
+                    Text("● 有 \(model.pendingChangeCount) 处改动**还没写进鼠标** —— 复制 / 粘贴 / 改为都只是改了上面的预览，"
+                         + "点「写入到鼠标」才会真的写进设备（写完会自动读回校验）。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Text("板上内存改完在别的电脑上、没开 Smoose 时同样生效。首次写入前会把该档位的原始字节备份到 "
                      + "~/Library/Application Support/app.smoose.macos/onboard-backup/，写坏了可以照着备份还原。"

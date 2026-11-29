@@ -2245,6 +2245,17 @@ H48WFAILS=""
 /bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'copyMacroToClipboard' || H48WFAILS="$H48WFAILS H48Wf"
 if [ -z "$H48WFAILS" ]; then ok "H48_W 复制/粘贴（动作复制 + 宏剪贴板互通）"; else bad "H48_W 复制/粘贴没接上$H48WFAILS"; fi
 
+echo "== H49_W: 「改了还没写进鼠标」的提示必须接上（2026-11-29 第五十轮）=="
+# 用户反馈「左倾 改复制不成功」时查到的事实：复制/粘贴/改为**只改界面草稿**，
+# 必须再点「写入到鼠标」才写进设备 —— 以前界面毫无提示，看着像改好了，设备里其实没变。
+# 所以「待写入」提示是功能的一部分，不是装饰。
+H49WFAILS=""
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'pendingChangeCount' || H49WFAILS="$H49WFAILS H49Wa"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func refreshPending' || H49WFAILS="$H49WFAILS H49Wb"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'private var originals' || H49WFAILS="$H49WFAILS H49Wc"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '还没写进鼠标' || H49WFAILS="$H49WFAILS H49Wd"
+if [ -z "$H49WFAILS" ]; then ok "H49_W 待写入提示（改动计数 / 状态行 / 原始字节比对）"; else bad "H49_W 待写入提示没接上$H49WFAILS"; fi
+
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
 # 背景（用户 2026-11-06 反馈「鼠标静置后再动起步发黏、慢慢恢复正常」）：
 # 接管加速度=0 依赖 HID 参数持续保持。鼠标省电挂起 / 重枚举后 macOS 把

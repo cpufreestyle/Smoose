@@ -1179,6 +1179,10 @@ final class OnboardProfilesModel: ObservableObject {
     @Published private(set) var selectedSector: Int = 0
 
     private var drafts: [Int: HIDPPOnboardProfile] = [:]
+    /// 从设备读到的原始字节（用来判断「改了但还没写进去」）。
+    private var originals: [Int: [UInt8]] = [:]
+    /// 当前档位里「改了但还没写进鼠标」的按键数量。
+    @Published private(set) var pendingChangeCount = 0
 
     /// 读取板载内存（后台线程，不卡界面）。
     func load() {
@@ -1198,10 +1202,12 @@ final class OnboardProfilesModel: ObservableObject {
                     + " · 当前档位 \(overview.activeProfile) · 共 \(overview.count) 个"
                 // 把每个档位的原始字节取回来做编辑底稿（写回时只改动的字节）。
                 var loaded: [Int: HIDPPOnboardProfile] = [:]
+                self.originals.removeAll()      // 先清掉旧档位的原始字节，别把新读的在下面冲掉
                 for profile in overview.profiles {
                     if let bytes = HIDPPOnboard.readProfileBytes(sector: profile.sector) {
                         loaded[profile.sector] = HIDPPOnboardProfile(raw: bytes,
                                                                     buttonCount: overview.buttonCount)
+                        self.originals[profile.sector] = bytes
                     }
                 }
                 self.drafts = loaded
@@ -1320,6 +1326,33 @@ final class OnboardProfilesModel: ObservableObject {
         else { value.setGButton(index, action: action) }
         drafts[selectedSector] = value
         draft = value
+        refreshPending()
+    }
+
+    /// 重算「改了但还没写进鼠标」的按键数，并把提示写进状态行。
+    ///
+    /// 这一条是 2026-11-29 用户反馈「复制不成功」时补的：
+    /// 复制 / 粘贴 / 改为**只改界面草稿**，必须再点「写入到鼠标」才真的写进设备；
+    /// 之前界面毫无提示，用户以为已经生效（设备里其实一个字节都没变）。
+    private func refreshPending() {
+        var count = 0
+        if let edited = drafts[selectedSector], let original = originals[selectedSector] {
+            let before = HIDPPOnboardProfile(raw: original, buttonCount: edited.buttonCount)
+            for index in 0..<max(edited.buttons.count, before.buttons.count) {
+                let a = index < edited.buttons.count ? edited.buttons[index] : nil
+                let b = index < before.buttons.count ? before.buttons[index] : nil
+                if a != b { count += 1 }
+            }
+            for index in 0..<max(edited.gbuttons.count, before.gbuttons.count) {
+                let a = index < edited.gbuttons.count ? edited.gbuttons[index] : nil
+                let b = index < before.gbuttons.count ? before.gbuttons[index] : nil
+                if a != b { count += 1 }
+            }
+        }
+        pendingChangeCount = count
+        if count > 0 {
+            statusText = "有 \(count) 处改动**还没写进鼠标** —— 点「写入到鼠标」才会生效"
+        }
     }
 
     /// 某个档位有没有备份文件（写过一次才有）。
@@ -1349,7 +1382,9 @@ final class OnboardProfilesModel: ObservableObject {
                     let count = self.overview?.buttonCount ?? 11
                     self.drafts[sector] = HIDPPOnboardProfile(raw: readBack, buttonCount: count)
                     self.draft = self.drafts[sector]
+                    self.originals[sector] = readBack
                     self.pendingMacro = nil
+                    self.pendingChangeCount = 0
                 }
             }
         }
