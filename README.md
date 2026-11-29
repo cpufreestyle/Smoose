@@ -38,7 +38,7 @@ sha256 `bc287b63cb868afa7f84f9ca8a11daba68c69bccdb73bee8a58a5e0521449691`），
 | 指针速度倍率 | Event Tap 原地改写 `mouseMoved` 的 delta（`HIDPointerResolution` 在现代 macOS 不可写，所以不走 HID） |
 | 光标放大 | 写入系统「摇动鼠标指针以定位」偏好并把生效条件说清楚：macOS 只在登录时加载该偏好，需重新登录或到系统设置里手动切换一次才生效；写后独立读回校验，失败回弹不假绿 |
 | 罗技硬件直控 | 纯 Swift 原生 HID++ 2.0 `0x2201`：先向设备查询 feature，再按**设备回报的真实范围**生成 DPI 档位（本机 100–25600、步进 50），写入后读回确认，失败明确报错；无需常驻 Logi Options+ |
-| 真实型号回填 | 游戏页罗技那行显示接收器背后的**真实鼠标型号**（HID++ `0x0005`，实测 `G502 X LIGHTSPEE`），不是写死的 "USB Receiver"。接收器休眠或处于 HID++ Resource Error 时会自动重试：先每 3 秒一次共 6 次，再每分钟一次最长 30 分钟，恢复后自动换成真实型号，**不用重启** |
+| 真实型号回填 | **指针页与游戏页**都显示接收器背后的**真实鼠标型号**（HID++ `0x0005`，实测 `G502 X LIGHTSPEE`），不是写死的 "USB Receiver"。接收器休眠或处于 HID++ Resource Error 时会自动重试：先每 3 秒一次共 6 次，再每分钟一次最长 30 分钟，恢复后自动换成真实型号，**不用重启** |
 | 窗口自适应 | 设置窗口可拖拽调整大小，页面内容（字号 / 间距 / 控件）随之等比放大，2× 封顶；菜单栏弹窗宽随内容 |
 | 首屏状态 | 常规页顶部显示辅助功能 / 滚动接管 / 指针设备 / 当前 App 四项状态，异常项可一键跳转 |
 | 一键诊断 | 关于页可复制包含权限、event tap、设备、当前 App 和最近滚动来源的诊断报告，并可重新检测 |
@@ -130,7 +130,7 @@ Apple Development 证书（默认路径）→ ③ ad-hoc 并打印警告。
 ### 一键验证（harness）
 
 ```bash
-./run_tests.sh                                        # 离线，PASS=111 FAIL=0
+./run_tests.sh                                        # 离线，PASS=118 FAIL=0
 SMOOSE_SWIFT_EXTRA=-disable-sandbox ./run_tests.sh    # 受限环境（CI / agent 沙箱）
 ```
 
@@ -157,7 +157,7 @@ SMOOSE_SWIFT_EXTRA=-disable-sandbox ./run_tests.sh    # 受限环境（CI / agen
 | **V / V_W / V_LC / V_MUT** | **设备级滚动类型识别与拔插归属（20 项）**：设备键形态 / 能力分类与合并 / 三层判定与退化不变式 / 旧配置解码 / 判定参与签名 / 在线设备归属与同时间裁决 / 接线守卫；`V_LC` 守退出收尾，`V_MUT_disconnected`、`V_MUT_tiebreak` 抓变异 |
 | **S40** | **设备插拔与设备表刷新**：`IOHIDManager` 必须挂到在跑的 run loop（否则插拔回调永不派发）、设备表 `@Published`、行视图订阅 |
 
-（上表是主要阶段；完整执行顺序以 `run_tests.sh` 输出的 `== X:` 为准，当前 `PASS=111 FAIL=0`。）
+（上表是主要阶段；完整执行顺序以 `run_tests.sh` 输出的 `== X:` 为准，当前 `PASS=118 FAIL=0`。）
 
 改引擎 / 持久化 / 自动更新 / **指针加速度**代码后必须跑一遍，全部 PASS 才算完成。
 契约与断言清单见 [SPEC.md](SPEC.md)；关键坑与真机验证记录见 [HANDOFF.md](HANDOFF.md)。

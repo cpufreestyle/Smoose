@@ -6,6 +6,50 @@
 >
 > 本文档面向接手维护的开发者，记录架构、能力、关键坑、构建方式与未决项。
 >
+> **2026-11-29 第四十六轮（用户「读取交接 继续」→ 指针页也显示真实硬件型号；PASS=118 FAIL=0，未发版）**：
+> 本轮先补第四十五轮的收尾缺口，再做一项用户原话里早就该做完的事。
+> **① 收尾缺口**：第四十五轮发了 v1.5.1，但 `Resources/Info.plist` 的版本号抬升与文档更新
+> **没进 GitHub** —— 远端 `main` 仍是 `7cb7208`（Info.plist 还是 1.5.0/14），
+> 任何人新克隆仓库构建出来的都是 1.5.0，与线上 v1.5.1 对不上。
+> 已用 `api.github.com` 的 REST 提交路径补上（blob → tree → commit → ref），
+> 远端 `main` 推进到 `fd9a9f32c5`（commit message `release: v1.5.1（版本号抬到 1.5.1/15 + 文档同步）`），
+> 已核对远端 `Resources/Info.plist` = 1.5.1/15。
+> **② 本轮主线**：用户 2026-10-28 的原话是「能不能都显示**实际硬件**」——
+> 第四十三轮只把「游戏」页换成真实型号，「指针」页设备行与状态区一直写着 `USB Receiver`。
+> 改动：
+> - `Sources/GamePerf.swift` 新增纯函数 `HardwareNameResolver.displayTitles`：
+>   先按 `LocationID` 解析真实名（空串 / 通用名 / 没读到都回退系统名），
+>   再按「系统名重复 **或** 真实名重复」判同名并追加 PID / USB 位置。
+>   判据取「或」是为了**老行为不退化**（两个接收器系统名都叫 `USB Receiver`，解出真名前也要带后缀），
+>   「真实名重复」是新增场景（两只同型号鼠标接两台接收器）。
+> - `Sources/PointerController.swift` 增 `receiverNamesProvider`（由 `App.swift` 注入
+>   `HIDPPNameCache.shared.names`，控制器不直接依赖 HID++ 层，与 `GamePerfProbe.hardwareNameSource` 同构）
+>   与 `@Published deviceTitles`；`statusLabel` 改用标题。
+> - **真机截图抓到的第二个缺口**：设备行换名了、状态区还写着 `USB Receiver`。
+>   根因是 `apply(force:false)` 的签名短路（加速度签名没变就 return，真实名后到时文案永不重算）。
+>   修法：签名之外加「标题签名」，标题变了也必须重算状态文案（`appliedTitlesSignature` / `titlesChanged`）。
+> - `Sources/LogitechHIDPP.swift`：`HIDPPNameCache.update` 发 `.smooseHardwareNamesChanged`，
+>   `PointerController` 监听后 `refresh(force:false)` —— 名字是异步补读出来的，读到就自己反映到界面。
+>   通知名**定义在 LogitechHIDPP.swift**（不是 Model.swift）：N 段 harness 只编译
+>   `LogitechHIDPP.swift` + `HIDPPProtocol.swift`，通知名随文件走才不会漏（第一版放在 Model.swift 直接编译失败）。
+> - `Sources/Views.swift`：指针页设备行用 `controller.deviceTitles`；指针页「设备」区补
+>   「还有接收器没读到真实型号」的提示（与游戏页同一判据）；游戏页改用同一 `displayTitles` 口径。
+> **harness**：H45a–H45h（真实名优先 / 回退 / 系统名重复仍消歧 / 真实名重复也消歧 / 单设备不加后缀 /
+> 非罗技不动 / 数量守恒）+ `H45_W` 九条接线守卫 + 两趟变异
+> （真实名被忽略 → H45a 红；真实名重复不消歧 → H45e 红）。
+> 全量 `SMOOSE_SWIFT_EXTRA=-disable-sandbox ./run_tests.sh` → **PASS=118 FAIL=0**（原 115）。
+> **部署**：`/Applications/Smoose.app` = 1.5.1 / build 15，Mach-O sha256 `e0c10d5c…56d38`，
+> `codesign --verify --deep --strict` 通过、`TeamIdentifier=6U2DQJ6Z2N`、pid 860、
+> 系统级 TCC `kTCCServiceAccessibility|app.smoose.macos|2` 保留；
+> 旧包备份 `docs/backups/Smoose.app.prev-1.5.1-20261129_*.app`（保留 2 个，
+> 其余 3 个 `mv` 到 `~/.Trash/smoose-cleanup-20261129_46/`，附 `MANIFEST.txt`，可整体拖回）。
+> **真机验收**（AX 只读文本导出）：指针页设备行 = `G502 X LIGHTSPEE` / `G915 TKL` /
+> `Apple Internal Keyboard / Trackpad（内置）`，状态区首行也以 `G502 X LIGHTSPEE` 开头，无 `USB Receiver`；
+> 游戏页无回归（三行 `USB · 1000 Hz` / `Bluetooth Low Energy · 125 Hz` / `FIFO · 125 Hz`），
+> 且未出现「还没读到真实型号」提示。
+> **本轮未发版**：线上仍是 v1.5.1；本轮改动尚未进 Release（`Resources/Info.plist` 仍是 1.5.1/15）。
+> **下一轮建议**：把本轮 + 第四十五轮的未发布改动一起发 v1.5.2（真实型号两页显示 + 接收器恢复自动回填）。
+>
 > **2026-11-29 第四十五轮（用户「读取交接 继续」→ 接收器恢复后自动回填真实型号；PASS=115 FAIL=0，**已发版 v1.5.1**）**：
 > 起点是第四十四轮记下的已知限制：**接收器从 HID++ Resource Error 恢复后，正在运行的 App 不会自动重探**，
 > 游戏页会一直停在 `USB Receiver`，必须重启 Smoose 或点「刷新」。本轮把它做成自动恢复。
@@ -945,21 +989,21 @@
 > 构建 `SMOOSE_SWIFT_EXTRA=-disable-sandbox ./build.sh` RC=0，Mach-O sha256 `5df0421418606e865137584dfeb6f009951ea3baed83a62cc8fc2a336dd6cd46`，`codesign --verify --deep --strict` 通过、`TeamIdentifier=6U2DQJ6Z2N`。已 ditto 到 `/Applications/Smoose.app` 并重启（pid 68648，1.5.0 / build 14，辅助功能 `auth_value=2`）；旧包备份在 `docs/backups/Smoose.app.prev-1.5.0-20261117_224116.app`。**未发版；代码与文档提交 `fea54fc` 已推送到 GitHub `main`。**
 > 线上仍按 `/releases/latest` 为准。
 >
-> 下表前半段保留了历史快照；**当前实测以 `/Applications` 的 1.5.0 / build 14 和
-> 2026-11-18 交接刷新轮记录为准**。旧行里的 1.4.2、`PASS=27` 等数字是当时版本，不再是现值。
+> 下表前半段保留了历史快照；**当前实测以 `/Applications` 的 1.5.1 / build 15 和
+> 2026-11-29 第四十六轮记录为准**。旧行里的 1.4.2、`PASS=27` 等数字是当时版本，不再是现值。
 
 | 项 | 状态 |
 | --- | --- |
-| 当前实测（2026-11-29 交接对齐轮） | `/Applications/Smoose.app` = **1.5.0 / build 14**，Mach-O sha256 `cabee018f22fe0e209fd17b67dcdee4ebaf150ab66e262b9c49059c3850db977`，`codesign --verify --deep --strict` 通过，`TeamIdentifier=6U2DQJ6Z2N`，进程 pid 2732，系统级 TCC `kTCCServiceAccessibility\|app.smoose.macos\|2`；源码 **18 个 Swift + `TouchEvents.c` + 3 个 IOHID 头**（Swift 8576 行），全量 harness **PASS=111 FAIL=0**；接收器 Resource Error 已恢复，重启后游戏页只读 AX 确认 `G502 X LIGHTSPEE`。版本号未动、未发版。 |
+| 当前实测（2026-11-29 第四十六轮） | `/Applications/Smoose.app` = **1.5.1 / build 15**，Mach-O sha256 `e0c10d5ce0a655fb880764d3ee83a6cc7891854bc34ba9417adf8970c4156d38`，`codesign --verify --deep --strict` 通过，`TeamIdentifier=6U2DQJ6Z2N`，进程 pid 860，系统级 TCC `kTCCServiceAccessibility\|app.smoose.macos\|2`；源码 **18 个 Swift + `TouchEvents.c` + 3 个 IOHID 头**（Swift 8833 行 / 含 C 与头 9695 行），全量 harness **PASS=118 FAIL=0**；指针页与游戏页的只读 AX 均确认 `G502 X LIGHTSPEE`（指针页状态区也已是真名）。本轮改动**未发版**（线上仍是 v1.5.1）。 |
 | 位置 | `/Users/a1-6/AI Shared/repo/Smoose/` |
 | 功能完整性 | 滚动平滑 / 倍率 / 双轴 / 每应用 / 按键绑定 / 指针加速度 / 指针速度倍率 / 侧键动作 / 指针放大 / 游戏性能检测 / 合成事件触控板相位 / 点击刹车 全部已实现 |
 | 已编译产物 | `/Applications/Smoose.app` 版本 **1.4.2**（**2026-11-01 v1.4.2 发版后部署**）。Mach-O 二进制 sha256 `d88b72054548a30bd49446447388df719bd919117fa662a31ab9e8456bc30dca`（1.4.2 发版部署后实测）。**2026-11-02 起 `/Applications/Smoose.app` 是未发版的工作副本**：2026-11-02 含游戏性能检测（Mach-O sha256 `cb00dbd3105ec7da…`）；**2026-11-03 第十五轮后含合成事件相位 + 点击刹车 + Dock 透传，Mach-O sha256 `f10ff7a677dbab1686639b90af85489e3227bfb3dff351f744c5e1f825d4358e`**（`codesign --verify --deep --strict` 通过、`TeamIdentifier=6U2DQJ6Z2N`、辅助功能授权 `auth_value=2` 保留、`open -a` 启动无崩溃、`smoose://settings?tab=scroll` 弹出 560×548 设置窗），`codesign --verify --deep --strict` 通过、`TeamIdentifier=6U2DQJ6Z2N`、辅助功能授权 `auth_value=2` 保留、启动无崩溃、真机预览四项指标均为真实数据）。含 10-26 安全加固、10-27/10-28 修复、10-29 upToDate 反馈与六项优化、10-31 罗技 HID++ 直控 + 原生轻扫手势、窗口可调整大小（1.2.3）与内容自适应（1.3.0）、滚轮加速快捷键（1.4.0）、滚动曲线实时预览（1.4.0）；`codesign --verify --deep --strict` 通过、`TeamIdentifier=6U2DQJ6Z2N` 与客户端期望一致、辅助功能授权 `auth_value=2` 保留、启动无崩溃。隔离备份链（2026-11-03 清理轮已整体移至点号目录 `~/.smoose-rollbacks/`，不进 Spotlight，保留回滚能力；目录内 `MANIFEST.txt` 逐条记录版本 / build / sha256 / 体积 / 理由）：`Smoose-1.2.1-predeploy.app` / `Smoose-1.3.0-pre-140.app` / `Smoose-1.4.0-pre-141.app` / `Smoose-1.4.1-pre-deploy.app` / `Smoose-1.4.2-pre-deploy.app` / `Smoose-1.4.2-pre-gameperf.app`（含游戏功能前的最后一个可用版，可回滚）/ `Smoose-1.4.2-pre-phase.app`（含本轮相位功能前的最后一个可用版，Mach-O `cb00dbd3…`，可回滚）。自动更新端到端安装已真机闭环实测（D20）。部署用 ditto 配方，见 §6.1a。**2026-11-06 第十六轮重新部署**（含加速度漂移修复，未发版），Mach-O sha256 `7346f355db861bd135e9133a0b18ca849f5b37f04d85803ee7e51cfe51e173ff`，`PASS=27 FAIL=0`，真机端到端 6s 自愈已验证 |
 | 源码 | `Sources/` **19 个 Swift 编译单元 + `TouchEvents.c` + 3 个 IOHID 头**（2026-11-18 实测：Swift 8272 行、含 C/头 9145 行；较 11-15 新增 `DeviceAttribution.swift` 337 行、`HelpText.swift` 241 行、`ScrollPhases.swift` 155 行）。文件清单与行数以 `./build.sh` 编译清单 + `wc -l Sources/*` 为准。 |
 | 构建 | `build.sh`（签名身份三级回退：`SMOOSE_SIGN_ID` → 自动探测本机 Apple Development 证书 → ad-hoc 并警告） |
 | 发布 | `scripts/release.sh`（打 zip + 自检 + 可选发 GitHub Release） |
-| 验证 | `run_tests.sh`（harness，2026-11-28 实测 **PASS=111 FAIL=0**；含 A/A2/B/C/D/E/F/F2/G/G2/G2b/G2c/G3/S/S18-S39/H（含 H42 消歧 + H43 真实硬件名 + H43_MUT/H43_MUT2）/I/J/K/L/M/N/O/P/S/T/Z/Q/V）、`Tests/InterpTest.swift`、`Probe/`（6 个探针，见下） |
+| 验证 | `run_tests.sh`（harness，2026-11-29 实测 **PASS=118 FAIL=0**；含 A/A2/B/C/D/E/F/F2/G/G2/G2b/G2c/G3/S/S18-S39/H（含 H42 消歧 + H43 真实硬件名 + H43_MUT/H43_MUT2 + H44 补读重试 + H45 两页统一真实名与 H45_MUT/H45_MUT2）/I/J/K/L/M/N/O/P/S/T/Z/Q/V）、`Tests/InterpTest.swift`、`Probe/`（6 个探针，见下） |
 | 规格 | `SPEC.md`（契约 + 断言，见 §9 落位规则） |
-| 版本源 | GitHub `cpufreestyle/Smoose`（public）。**latest = v1.5.0**（2026-11-14 发布，asset `Smoose-1.5.0.zip` 1,192,543 字节 / `sha256:0368ccbe…`）。历史 tag v1.1.0…v1.4.6 均在线。**判断发版只认 `GET /releases/latest` 的 tag + asset digest**，本地 `dist/` 会被外部进程反复重打（11-18 实测 `0a46833f…`）。 |
+| 版本源 | GitHub `cpufreestyle/Smoose`（public）。**latest = v1.5.1**（2026-11-29 发布，asset `Smoose-1.5.1.zip` 1,251,194 字节 / `sha256:bc287b63…49691`）。远端 `main` = `fd9a9f32c5`（含 1.5.1 版本号与文档）。历史 tag v1.1.0…v1.4.6 均在线。**判断发版只认 `GET /releases/latest` 的 tag + asset digest**，本地 `dist/` 会被外部进程反复重打（11-18 实测 `0a46833f…`）。 |
 
 入口形态：**纯 AppKit**，不是 SwiftUI `App` 协议。详见 §3。
 
@@ -1786,7 +1830,7 @@ CONNECT 直接回 503 / TLS 握手 EOF。实测：`git clone` 第 7 次成功、
     仍未做的三项及理由见 SPEC §26.9：LinearMouse 的速率投影（改距离语义）、
     速度式模型 + 惯性（作废已有曲线参数）、Mos 的 `CGEventPostToPid` 直投（不赌）。
   - 侧键与手势：走 macOS 标准 HID button 3/4/5，罗技鼠标（如 G502 X、MX 等）插上直接可用，支持 13 种原生动作与每应用覆盖；Logitech HID++ 2.0 硬件 DPI 直控已支持。厂商特有的 HID++ 侧键上报与手势层维持不做。
-  - **设备型号名（2026-11-28）**：游戏页的「真实硬件名」只对罗技 HID++ 接收器生效（读特性 `0x0005`）；
+  - **设备型号名（2026-11-28）**：**指针页与游戏页**都显示真实硬件名（读 HID++ 特性 `0x0005`）；
     其它厂商若系统 `Product` 就是真名（如 SteelSeries `Rival Gaming Mouse`）本来就对，不支持 `0x0005` 的一律回退系统名。
     接收器休眠时首次可能读不到，App 会隔 3 秒补读、最多 6 次，仍失败就显示 `USB Receiver`。
   - **接收器从 HID++ 错误态恢复后不会自动重探（2026-11-29 实测；2026-11-29 第四十五轮已改为自动回填）**：
@@ -1893,6 +1937,12 @@ CONNECT 直接回 503 / TLS 握手 EOF。实测：`git clone` 第 7 次成功、
 - [x] **远端代码已推送（2026-10-27）**：远端从 `8b5cea4`（v1.2.0，10-22）推进到 `c61ad98`，
       历史完整保留（工作区不是 git 仓库，是在 clone 出的副本上提交后 push 的）。
       后续改动继续走「clone 副本 → 同步文件 → commit → push」这条路。
+      ⚠️ **2026-11-29 第四十六轮补记**：`github.com` 会被本机代理 fake-ip 劫持到不可达地址
+      （`api.github.com` 仍可达），此时 `git push` 必失败（连不上 443）。
+      绕法：用 `api.github.com` 的 REST 路径手工提交 ——
+      `POST /git/blobs`（base64 内容）→ `POST /git/trees`（带 `base_tree`）→
+      `POST /git/commits` → `PATCH /git/refs/heads/main`；token 从 `git credential fill` 取。
+      脚本留在 `/tmp/smoose_push/api_push.py`（临时文件，不入库）。
       ⚠️ 10-27 曾在工作区留下一个**空的 `.git` 目录**，会让 `git status` 报
       `fatal: not a git repository`，本轮已移入回收站（§6.1d）。别再手建空 `.git`。
 - [x] 2026-10-27 第二轮文档同步：README 阶段表改十一段、HANDOFF/SPEC 源码行数对齐实测（3311 行 / Updater 639）、

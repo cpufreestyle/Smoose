@@ -1786,3 +1786,47 @@ TCC `kTCCServiceAccessibility|app.smoose.macos|2` 保留。未发版。
   bundle id `app.smoose.macos` / `codesign --verify --deep --strict` 通过 / `TeamIdentifier=6U2DQJ6Z2N`；
 - 该线上包原样部署到 `/Applications/Smoose.app`（Mach-O sha256 `094f2431…5c92a1`），pid 9704，
   TCC `kTCCServiceAccessibility|app.smoose.macos|2` 保留；游戏页 OCR 仍读出 `G502 X LIGHTSPEE`。
+
+## 54. 指针页也显示真实硬件型号（2026-11-29 第四十六轮）
+
+**起点**：§51 只把「游戏」页换成真实型号，「指针」页的设备行仍然是 `USB Receiver`。
+用户 2026-10-28 的原话是「能不能都显示**实际硬件**」——「都」字意味着所有出现设备名的地方，
+只改一页等于没改完。实测确认：指针页设备行与状态区都写着 `USB Receiver`。
+
+**实现分层**：
+
+- `GamePerf.swift` 新增纯函数 `HardwareNameResolver.displayTitles(receiverNames:devices:)`：
+  先按 `LocationID` 解析真实名（沿用 `resolve` 的回退规则：空串 / 通用名 / 没读到都回退系统名），
+  再按「系统名重复 **或** 真实名重复」判同名并追加 PID / USB 位置。
+  判据取「或」而不是「真实名优先」是为了**老行为不退化**：两个接收器的系统名都叫 `USB Receiver`，
+  真实名解出来之前也必须带后缀（否则用户以为重复）；真实名重复是新增场景
+  （两只同型号鼠标接在两台接收器上，光看名字分不出是哪台）。
+- `PointerController` 增 `receiverNamesProvider: () -> [UInt32: String]`（由 `App.swift` 注入
+  `HIDPPNameCache.shared.names`）与 `@Published deviceTitles: [UInt64: String]`。
+  控制器不直接依赖 HID++ 层，注入方式与 `GamePerfProbe.hardwareNameSource` 一致。
+- 状态区文案（`statusLabel`）改用 `deviceTitles` —— 真机截图抓到的第二个缺口：
+  设备行换名了、状态区还写着 `USB Receiver`。根因是 `apply(force:false)` 的签名短路：
+  加速度签名没变就直接 return，真实名后到时文案永远不重算。
+  修法：签名之外再加一个「标题签名」，标题变了也必须重算状态文案（`appliedTitlesSignature` / `titlesChanged`）。
+- 名字是异步补读出来的，读到之后要能自己反映到界面上：`HIDPPNameCache.update` 发
+  `.smooseHardwareNamesChanged`，`PointerController` 监听它并 `refresh(force:false)`。
+  通知名定义在 `LogitechHIDPP.swift`（不是 `Model.swift`）：N 段 harness 只编译
+  `LogitechHIDPP.swift` + `HIDPPProtocol.swift`，通知名随文件走才不会漏。
+- 指针页「设备」区补一行「还有接收器没读到真实型号」的提示（与游戏页同一判据
+  `HardwareNameResolver.hasPendingReceiver`），免得用户看到 `USB Receiver` 以为功能坏了。
+
+**真机验收**（AX 只读文本导出，不截图 OCR）：
+
+- 指针页设备行：`G502 X LIGHTSPEE` / `G915 TKL` / `Apple Internal Keyboard / Trackpad（内置）`，
+  无 `USB Receiver` 行；
+- 指针页状态区首行：`G502 X LIGHTSPEE  线性 1:1（加速与灵敏度均禁用） · 线性标志 不支持(回退 -1) · 回读 -1.000 …`；
+- 游戏页无回归：三行仍是 `USB · 1000 Hz` / `Bluetooth Low Energy · 125 Hz` / `FIFO · 125 Hz`，
+  首行 `G502 X LIGHTSPEE`，且未出现「还没读到真实型号」提示。
+
+**harness**：H45a–H45h 覆盖真实名优先、读不到回退、系统名重复仍消歧、真实名重复也消歧、
+单设备不加后缀、非罗技设备不动、标题数量守恒；`H45_W` 七条接线守卫（来源 / 通知 / 标题 / 注入 /
+状态区重算）；`H45_MUT`（真实名被忽略）要求 `H45a` 变红，`H45_MUT2`（真实名重复不消歧）要求 `H45e` 变红。
+全量 `PASS=118 FAIL=0`。
+
+**边界**：真实名仍然只对罗技 HID++ 接收器生效；其它厂商设备继续显示系统 `Product` 名。
+「接收器恢复后自动回填」仍是 §53 的慢速兜底节奏（最快 1 分钟），本轮没有改这个取舍。

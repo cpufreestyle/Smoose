@@ -1783,6 +1783,52 @@ require(HardwareNameResolver.hasPendingReceiver(
             receiverNames: [:]),
         "H44o 接收器名大小写不同也要能识别")
 
+// ---- H45 列表级标题：指针页与游戏页共用同一口径（2026-11-29 第四十六轮）----
+// 背景：第四十三轮只把「游戏」页换成真实硬件名，指针页设备行仍然是 "USB Receiver"。
+// 用户原话是「能不能都显示实际硬件」—— 两页口径必须一致，否则用户以为功能只在一页生效。
+// 列表级标题要解决三件事：真实名优先、同名消歧、消歧判据不能退化（老行为：系统名重复要带后缀）。
+let h45Devices: [(name: String, locationID: UInt32, productID: UInt32)] = [
+    (name: "USB Receiver", locationID: 0x01100000, productID: 50504),
+    (name: "USB Receiver", locationID: 0x03100000, productID: 50503),
+]
+let h45One = HardwareNameResolver.displayTitles(
+    receiverNames: [0x01100000: "G502 X LIGHTSPEE"],
+    devices: [(name: "USB Receiver", locationID: 0x01100000, productID: 50504)])
+require(h45One == ["G502 X LIGHTSPEE"],
+        "H45a 指针页设备行必须显示真实硬件名（不能还写 USB Receiver）")
+let h45NoName = HardwareNameResolver.displayTitles(receiverNames: [:],
+                                                   devices: h45Devices)
+require(h45NoName == ["USB Receiver（PID 50504）", "USB Receiver（PID 50503）"],
+        "H45b 读不到真实名时必须退回系统名 + PID 消歧（老行为不退化）")
+let h45Mixed = HardwareNameResolver.displayTitles(
+    receiverNames: [0x01100000: "G502 X LIGHTSPEE"],
+    devices: h45Devices)
+require(h45Mixed[0] == "G502 X LIGHTSPEE（PID 50504）",
+        "H45c 系统名重复时真实名行仍要带 PID 消歧后缀")
+require(h45Mixed[1] == "USB Receiver（PID 50503）",
+        "H45d 没读到真实名的那台仍按系统名消歧")
+// 两只同型号鼠标接在**不同**接收器上：系统名本来就不同（"USB Receiver" / "Bolt Receiver"），
+// 只有解析后的真实名撞了 —— 这才是 realDup 这条判据唯一能起作用的场景。
+let h45SameModel = HardwareNameResolver.displayTitles(
+    receiverNames: [0x01100000: "G502 X", 0x03100000: "G502 X"],
+    devices: [(name: "USB Receiver", locationID: 0x01100000, productID: 50504),
+              (name: "Bolt Receiver", locationID: 0x03100000, productID: 50503)])
+require(h45SameModel == ["G502 X（PID 50504）", "G502 X（PID 50503）"],
+        "H45e 两台同型号真实名相同时也必须消歧（光看名字分不出是哪台）")
+let h45Single = HardwareNameResolver.displayTitles(
+    receiverNames: [:],
+    devices: [(name: "USB Receiver", locationID: 0x01100000, productID: 50504)])
+require(h45Single == ["USB Receiver"],
+        "H45f 只有一个设备时不得加后缀（单设备加后缀是噪音）")
+let h45Plain = HardwareNameResolver.displayTitles(
+    receiverNames: [:],
+    devices: [(name: "Rival Gaming Mouse", locationID: 0x02200000, productID: 0)])
+require(h45Plain == ["Rival Gaming Mouse"],
+        "H45g 非罗技设备（系统名本来就是真名）不得被改动")
+require(HardwareNameResolver.displayTitles(receiverNames: [0x01100000: "G502 X LIGHTSPEE"],
+                                            devices: h45Devices).count == 2,
+        "H45h 标题数量必须与设备数量一致")
+
 if failures == 0 { print("H-OK") } else { exit(1) }
 HSWIFT
 if "$SWIFTC" $SMOOSE_SWIFT_EXTRA -Onone -sdk "$SDK" -target arm64-apple-macos14.0 -I Sources -o "$WORK/h" \
@@ -1956,6 +2002,64 @@ SMOOSE_H_REAL="/Applications/Smoose.app" "$WORK/h44m3" 2>&1)" || H44M3RC=$?
   fi
 else
   bad "H44_MUT3 编译失败$(tail -3 "$WORK/h44m3.log")"
+fi
+
+echo "== H45_W: 指针页真实型号接线（2026-11-29 第四十六轮）=="
+# 纯逻辑断言只能证明 displayTitles 本身对；下面这几条证明它真的接到了界面上：
+# ① 控制器拿得到真实名来源并算出了标题；② 缓存更新会通知控制器刷新；
+# ③ 指针页设备行用的是标题而不是系统名；④ App 启动时真的注入了缓存。
+H45WFAILS=""
+/bin/echo "$(cat "$ROOT/Sources/PointerController.swift")" | /usr/bin/grep -q 'receiverNamesProvider' || H45WFAILS="$H45WFAILS H45Wa"
+/bin/echo "$(cat "$ROOT/Sources/PointerController.swift")" | /usr/bin/grep -q 'deviceTitles' || H45WFAILS="$H45WFAILS H45Wb"
+/bin/echo "$(cat "$ROOT/Sources/PointerController.swift")" | /usr/bin/grep -q 'addObserver(forName: .smooseHardwareNamesChanged' || H45WFAILS="$H45WFAILS H45Wc"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'post(name: .smooseHardwareNamesChanged' || H45WFAILS="$H45WFAILS H45Wd"
+/bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'receiverNamesProvider' || H45WFAILS="$H45WFAILS H45We"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'controller.deviceTitles' || H45WFAILS="$H45WFAILS H45Wf"
+/bin/echo "$(cat "$ROOT/Sources/GamePerf.swift")" | /usr/bin/grep -q 'static func displayTitles' || H45WFAILS="$H45WFAILS H45Wg"
+# 状态区文案不能被「加速度签名没变」的短路卡住：真实名是后到的，签名不变时也必须重算文案。
+/bin/echo "$(cat "$ROOT/Sources/PointerController.swift")" | /usr/bin/grep -q 'appliedTitlesSignature' || H45WFAILS="$H45WFAILS H45Wh"
+/bin/echo "$(cat "$ROOT/Sources/PointerController.swift")" | /usr/bin/grep -q 'titlesChanged' || H45WFAILS="$H45WFAILS H45Wi"
+if [ -z "$H45WFAILS" ]; then ok "H45_W 指针页真实型号接线（来源 / 通知 / 标题 / 注入）"; else bad "H45_W 真实型号没接到界面上$H45WFAILS"; fi
+
+# ---- H45_MUT: 列表级标题的负例变异（2026-11-29）----
+# 证明 H45a / H45e 真的会因为「标题口径写错」而变红。
+/bin/mkdir -p "$WORK/h45mut"
+/bin/cp Sources/HIDPPProtocol.swift "$WORK/h45mut/HIDPPProtocol.swift"
+
+# M1：真实名被忽略（永远用系统名）→ H45a 必须红
+/usr/bin/sed 's|^            resolve(receiverNames: receiverNames, locationID: $0.locationID, fallbackName: $0.name)$|            $0.name // MUTANT|' \
+    Sources/GamePerf.swift > "$WORK/h45mut/GamePerf.swift"
+if ! /usr/bin/grep -q 'MUTANT' "$WORK/h45mut/GamePerf.swift"; then
+  bad "H45_MUT 变异注入失败（前置没造出来，不能算验证过）"
+elif H44COMPILE "$WORK/h45mut" "$WORK/h45m1" 2>"$WORK/h45m1.log"; then
+  H45M1RC=0
+  H45M1OUT="$(SMOOSE_H_ADHOC="$HADHOC" SMOOSE_H_TAMPER="$HTAMPER" \
+  SMOOSE_H_REAL="/Applications/Smoose.app" "$WORK/h45m1" 2>&1)" || H45M1RC=$?
+  if [ "$H45M1RC" = "0" ] || ! /bin/echo "$H45M1OUT" | grep -q "^FAIL H45a"; then
+    bad "H45_MUT 真实名被忽略没被抓红(rc=$H45M1RC)"
+  else
+    ok "H45_MUT 变异验证（真实名被忽略会被 H45a 抓红）"
+  fi
+else
+  bad "H45_MUT 编译失败$(tail -3 "$WORK/h45m1.log")"
+fi
+
+# M2：真实名重复不消歧（只按系统名判同名）→ H45e 必须红
+/usr/bin/sed 's|^            let realDup = resolved.filter { $0 == resolved\[i\] }.count > 1$|            let realDup = false // MUTANT|' \
+    Sources/GamePerf.swift > "$WORK/h45mut/GamePerf.swift"
+if ! /usr/bin/grep -q 'MUTANT' "$WORK/h45mut/GamePerf.swift"; then
+  bad "H45_MUT2 变异注入失败（前置没造出来，不能算验证过）"
+elif H44COMPILE "$WORK/h45mut" "$WORK/h45m2" 2>"$WORK/h45m2.log"; then
+  H45M2RC=0
+  H45M2OUT="$(SMOOSE_H_ADHOC="$HADHOC" SMOOSE_H_TAMPER="$HTAMPER" \
+  SMOOSE_H_REAL="/Applications/Smoose.app" "$WORK/h45m2" 2>&1)" || H45M2RC=$?
+  if [ "$H45M2RC" = "0" ] || ! /bin/echo "$H45M2OUT" | grep -q "^FAIL H45e"; then
+    bad "H45_MUT2 同型号真实名不消歧没被抓红(rc=$H45M2RC)"
+  else
+    ok "H45_MUT2 变异验证（同型号真实名不消歧会被 H45e 抓红）"
+  fi
+else
+  bad "H45_MUT2 编译失败$(tail -3 "$WORK/h45m2.log")"
 fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="

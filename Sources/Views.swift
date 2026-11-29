@@ -982,18 +982,17 @@ struct GamePerfTab: View {
                 if probe.devices.isEmpty {
                     Text("还没有枚举到指针设备。").font(.system(size: 11)).foregroundStyle(.secondary)
                 } else {
-                    ForEach(probe.devices) { d in
-                        // 两个罗技接收器的 Product 都叫 "USB Receiver"，列表会出现两行同名。
-                        // 同名时追加 PID / USB 位置，用户才看得出这不是重复（2026-11-10）。
-                        // 2026-11-28：罗技接收器读到了 HID++ 0x0005 真实型号时优先显示真实硬件名。
-                        let title = HardwareNameResolver.displayTitle(
-                            receiverNames: probe.hardwareNames,
-                            name: d.name,
-                            productID: d.productID,
-                            locationID: d.locationID,
-                            ambiguous: DeviceLabel.hasSameNameSibling(name: d.name,
-                                                                     in: probe.devices.map(\.name)))
-                            + (d.builtIn ? "（内置）" : "")
+                    // 两个罗技接收器的 Product 都叫 "USB Receiver"，列表会出现两行同名。
+                    // 同名时追加 PID / USB 位置，用户才看得出这不是重复（2026-11-10）。
+                    // 罗技接收器读到了 HID++ 0x0005 真实型号时优先显示真实硬件名。
+                    // 口径与指针页共用 HardwareNameResolver.displayTitles（第四十六轮）。
+                    let h46Titles = HardwareNameResolver.displayTitles(
+                        receiverNames: probe.hardwareNames,
+                        devices: probe.devices.map {
+                            (name: $0.name, locationID: $0.locationID, productID: $0.productID)
+                        })
+                    ForEach(Array(probe.devices.enumerated()), id: \.element.id) { index, d in
+                        let title = h46Titles[index] + (d.builtIn ? "（内置）" : "")
                         HStack(alignment: .firstTextBaseline) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(title)
@@ -1568,6 +1567,17 @@ struct PointerTab: View {
                         ForEach(controller.devices) { device in
                             PointerDeviceRow(device: device, controller: controller)
                         }
+                        // 接收器可能正处在 HID++ Resource Error 或休眠，此刻读不到真实型号。
+                        // 读到之后设备行会自动换名（第四十六轮），所以明确告诉用户「等一会儿就好」。
+                        if HardwareNameResolver.hasPendingReceiver(
+                            deviceNames: controller.devices.map { ($0.name, $0.locationID) },
+                            receiverNames: controller.receiverNamesProvider()) {
+                            Text("有接收器还没读到真实型号（可能正处在 HID++ Resource Error 或休眠）。"
+                                 + "Smoose 会自动重试：先每 3 秒一次共 6 次，再每分钟一次最长 30 分钟；"
+                                 + "读到之后上面的设备行会自动换成真实型号，不用重启。")
+                                .font(.system(size: 10)).foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         Text("「滚动判定」只影响这一台设备：自动 = 按设备类型识别（触控面原样放行 / 滚轮鼠标交给平滑），识别不出来时才回落到「忽略触控板」开关。误判的第三方设备在这里单独改成「滚轮鼠标」即可，内置触控板仍受保护。")
                             .font(.system(size: 10))
                             .foregroundStyle(.tertiary)
@@ -1718,7 +1728,11 @@ struct PointerDeviceRow: View {
                     .foregroundStyle(.secondary)
                 // 同名设备（两个罗技接收器的 Product 都是 "USB Receiver"）追加 PID / USB 位置，
                 // 否则用户会以为列表重复了、也不知道接管覆盖了哪几台（2026-11-10）。
-                Text(DeviceLabel.disambiguate(
+                // 2026-11-28：罗技接收器读到了 HID++ 0x0005 真实型号时优先显示真实硬件名。
+                // 2026-11-29（第四十六轮）：真实型号改由 controller.deviceTitles 统一给
+                // （与游戏页同一口径：真实名优先 + 同名消歧）；读不到才退回旧的系统名 + PID 后缀。
+                Text(controller.deviceTitles[device.registryID]
+                     ?? DeviceLabel.disambiguate(
                         device.name,
                         productID: device.productID,
                         locationID: device.locationID,

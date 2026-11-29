@@ -254,6 +254,29 @@ enum HardwareNameResolver {
                 && receiverNames[entry.locationID] == nil
         }
     }
+
+    /// 列表级标题：真实硬件名优先 + 同名消歧（2026-11-29 第四十六轮）。
+    ///
+    /// 指针页设备行与游戏页设备行共用这一份口径，避免两页显示不一致。
+    /// 消歧判据取「系统名重复 **或** 解析后的真实名重复」：
+    ///  · 系统名重复 = 老行为（两个接收器都叫 "USB Receiver"，必须带 PID / USB 位置）；
+    ///  · 真实名重复 = 两只同型号鼠标接在两台接收器上，光看名字分不出来。
+    /// 两者取或，保证「旧行为不退化」的同时覆盖新场景。
+    /// 返回顺序与输入一致。
+    static func displayTitles(receiverNames: [UInt32: String],
+                              devices: [(name: String, locationID: UInt32, productID: UInt32)]) -> [String] {
+        let resolved = devices.map {
+            resolve(receiverNames: receiverNames, locationID: $0.locationID, fallbackName: $0.name)
+        }
+        return devices.indices.map { i in
+            let systemDup = devices.filter { $0.name == devices[i].name }.count > 1
+            let realDup = resolved.filter { $0 == resolved[i] }.count > 1
+            return DeviceLabel.disambiguate(resolved[i],
+                                            productID: devices[i].productID,
+                                            locationID: devices[i].locationID,
+                                            ambiguous: systemDup || realDup)
+        }
+    }
 }
 
 /// 从 IORegistry 读上报间隔。

@@ -343,6 +343,14 @@ private enum HIDPPProbe {
 // 而 DPI 探测本来就以 SeizeDevice 独占打开，读完能力再读名字最省事、也不会打架。
 // 结果缓存在 HIDPPNameCache，UI 每秒读缓存，绝不每秒去问硬件（会卡主线程）。
 
+extension Notification.Name {
+    /// 真实硬件名缓存更新（2026-11-29 第四十六轮）。
+    /// 真实型号是异步补读出来的，读到之后指针页设备行要自动换成真型号。
+    /// 定义放在这里（而不是 Model.swift）：N 段 harness 只编译 LogitechHIDPP.swift +
+    /// HIDPPProtocol.swift，通知名随文件走才不会漏。
+    static let smooseHardwareNamesChanged = Notification.Name("smoose.hardwareNamesChanged")
+}
+
 /// 接收器真实型号缓存：key = locationID（与鼠标服务共用），value = 型号。
 /// 读失败只“不更新”，绝不覆盖已经读到的好数据；拔光设备才清空。
 final class HIDPPNameCache {
@@ -371,6 +379,11 @@ final class HIDPPNameCache {
             unsupported.remove(k)     // 读到了就不算「不支持」了
         }
         lock.unlock()
+        // 通知界面：真实型号可能是异步补读出来的（第四十六轮）。
+        // 指针页设备行靠这个通知换成真型号，不用等用户重开设置。
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .smooseHardwareNamesChanged, object: nil)
+        }
     }
 
     /// 记录「这个接收器不支持 0x0005」（真机：PID 0xC548 的接口返回 feature index = 0）

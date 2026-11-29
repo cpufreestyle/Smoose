@@ -183,6 +183,11 @@ final class PointerController: ObservableObject {
     }
 
     @Published private(set) var devices: [MouseDevice] = []
+    /// 设备行的显示标题：真实硬件名优先 + 同名消歧。key = registryID。
+    /// 真实名来自 HID++ 0x0005（HIDPPNameCache），由 App.swift 注入 —— 这里不直接依赖 HID++ 层。
+    @Published private(set) var deviceTitles: [UInt64: String] = [:]
+    /// 真实硬件名来源。默认空字典 = 一律回退系统 Product 名。
+    var receiverNamesProvider: () -> [UInt32: String] = { [:] }
     @Published private(set) var baselines: [UInt64: Double] = [:]
     /// 首次见到设备时的线性缩放标志，供「恢复系统默认」用；缺失 = 原本没这个属性。
     private var linearBaselines: [UInt64: Int] = [:]
@@ -211,6 +216,8 @@ final class PointerController: ObservableObject {
     private static let resolutionKey = "HIDPointerResolution"
 
     private var appliedSignature = ""
+    /// 上一次生成状态文案时用的设备标题（真实型号可能后到）。
+    private var appliedTitlesSignature = ""
 
     // MARK: - 生命周期
 
@@ -225,6 +232,12 @@ final class PointerController: ObservableObject {
         // 配置变更 → 立刻重新套用。用户拖「加速度数值」滑条时不再等下一个轮询周期，
         // 这是原来 6 秒轮询唯一真正有用的场景，现在改成事件驱动。
         NotificationCenter.default.addObserver(forName: .smoosePointerConfigChanged, object: nil,
+                                               queue: .main) { [weak self] _ in
+            self?.refresh(force: false)
+        }
+        // 真实型号是异步补读出来的（接收器可能正处在 HID++ Resource Error 或休眠），
+        // 读到之后指针页的设备行要自动换成真型号，不能等用户重开设置。
+        NotificationCenter.default.addObserver(forName: .smooseHardwareNamesChanged, object: nil,
                                                queue: .main) { [weak self] _ in
             self?.refresh(force: false)
         }
@@ -284,8 +297,19 @@ final class PointerController: ObservableObject {
             }
         }
 
+        // 显示标题：真实硬件名优先（HID++ 0x0005），同名再追加 PID / USB 位置。
+        // 口径与游戏页共用 HardwareNameResolver.displayTitles，两页不会一个真名一个系统名。
+        let titles = HardwareNameResolver.displayTitles(
+            receiverNames: receiverNamesProvider(),
+            devices: found.map { (name: $0.name, locationID: $0.locationID, productID: $0.productID) })
+        var titleByRID: [UInt64: String] = [:]
+        for (index, device) in found.enumerated() {
+            titleByRID[device.registryID] = titles[index]
+        }
+
         DispatchQueue.main.async {
             self.devices = found
+            self.deviceTitles = titleByRID
             self.baselines = newBaselines
             self.linearBaselines = newLinearBaselines
             self.apply(force: force)
@@ -299,7 +323,10 @@ final class PointerController: ObservableObject {
     /// PID 50504 / PID 50503 两个接收器插在不同 USB 口上）。
     /// 只在列表里真的同名时才追加 PID / USB 位置；单设备时保持原样，不加噪音。
     private func statusLabel(_ d: MouseDevice, among all: [MouseDevice]) -> String {
-        DeviceLabel.disambiguate(d.name,
+        // 真实型号优先（第四十六轮）：罗技接收器的 Product 恒为 "USB Receiver"，
+        // 状态区写「USB Receiver（PID 50504）：…」用户依然不知道接的是哪只鼠标。
+        if let title = deviceTitles[d.registryID] { return title }
+        return DeviceLabel.disambiguate(d.name,
                                  productID: d.productID,
                                  locationID: d.locationID,
                                  ambiguous: DeviceLabel.hasSameNameSibling(name: d.name,
@@ -336,7 +363,15 @@ final class PointerController: ObservableObject {
             readings: readings.map { (rid: $0.rid, current: $0.current) },
             linear: readings.map { (rid: $0.rid, flag: $0.linear) }))
         // 加速度读数与线性缩放标志都参与签名：任一被系统改回去，这里必然不同
-        if !force && signature == appliedSignature { return }
+        // 签名没变就短路，不重复写设备。但**标题变了必须重算**：
+        // 真实型号是异步补读出来的，名字刚到时加速度签名完全没变，
+        // 沿用短路就会让状态区永远停在 "USB Receiver"（第四十六轮真机截图抓到）。
+        let titlesSignature = deviceTitles
+            .map { "\($0.key):\($0.value)" }
+            .sorted()
+            .joined(separator: "|")
+        let titlesChanged = titlesSignature != appliedTitlesSignature
+        if !force && signature == appliedSignature && !titlesChanged { return }
 
         var lines: [String] = []
         /// 只记录真正执行过写入的设备结果；跳过的触控板不进这个数组。
@@ -418,6 +453,7 @@ final class PointerController: ObservableObject {
             self.lastWriteOk = allOK
             self.appliedDescription = lines.isEmpty ? "没有可管理的指针设备" : lines.joined(separator: "\n")
         }
+        appliedTitlesSignature = titlesSignature
     }
 
     // MARK: - 设备插拔 / 重枚举

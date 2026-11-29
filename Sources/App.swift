@@ -45,6 +45,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { _ in
             ScrollEngine.shared.brake()
         }
+        // 指针页设备行同样显示真实型号（第四十六轮）：用户原话是「能不能都显示实际硬件」，
+        // 此前只有游戏页换了名，指针页还是 "USB Receiver"。同样是只读缓存，不问硬件。
+        // 必须在 PointerController.start() 之前注入 —— start() 里的首次枚举就要算标题。
+        PointerController.shared.receiverNamesProvider = {
+            HIDPPNameCache.shared.names
+        }
         PointerController.shared.start()
         // 设备归属（v1.5.0）：非独占监听鼠标 / 触控面 HID 集合，只记录设备活跃时间。
         // 输入监控权限缺失时内部自行降级，滚动判定回落事件启发式。
