@@ -293,9 +293,15 @@ private enum HIDPPProbe {
             let feat = s.request(0x00, HIDPPDPICommand.getFeature, [0x22, 0x01])
             // 顺手读真实鼠标型号（0x0005）。用户反馈游戏页只看到 "USB Receiver"，
             // 系统 Product 字段是接收器写死的，真实型号只有这里能拿到。
-            if locationID != 0,
-               let name = HIDPPNameReader.readName(session: s, awake: true) {
-                names[locationID] = name
+            if locationID != 0 {
+                switch HIDPPNameReader.readName(session: s, awake: true) {
+                case .name(let name):
+                    names[locationID] = name
+                case .unsupported:
+                    HIDPPNameCache.shared.markUnsupported(locationID)
+                case .transientError, .noResponse, .openFailed:
+                    break   // 交给下面的补读循环按节奏重试
+                }
             }
             if success != nil { continue }   // 已找到 DPI 能力，这一步只为补齐名字
 
@@ -343,26 +349,44 @@ final class HIDPPNameCache {
     static let shared = HIDPPNameCache()
     private let lock = NSLock()
     private var storage: [UInt32: String] = [:]
+    /// 明确不支持 HID++ 0x0005 的接收器：再读也不会有名字，**不要**为它空转重试。
+    private var unsupported: Set<UInt32> = []
 
     var names: [UInt32: String] {
         lock.lock(); defer { lock.unlock() }
         return storage
     }
 
+    /// 已被确认「不支持 0x0005」的接收器位置
+    var unsupportedLocations: Set<UInt32> {
+        lock.lock(); defer { lock.unlock() }
+        return unsupported
+    }
+
     func update(_ fresh: [UInt32: String]) {
         guard !fresh.isEmpty else { return }
         lock.lock()
-        for (k, v) in fresh { storage[k] = v }
+        for (k, v) in fresh {
+            storage[k] = v
+            unsupported.remove(k)     // 读到了就不算「不支持」了
+        }
+        lock.unlock()
+    }
+
+    /// 记录「这个接收器不支持 0x0005」（真机：PID 0xC548 的接口返回 feature index = 0）
+    func markUnsupported(_ locationID: UInt32) {
+        lock.lock()
+        unsupported.insert(locationID)
         lock.unlock()
     }
 
     func clear() {
-        lock.lock(); storage.removeAll(); lock.unlock()
+        lock.lock(); storage.removeAll(); unsupported.removeAll(); lock.unlock()
     }
 }
 
 enum HIDPPNameReader {
-    /// 在一条已经打开的会话上读一次真实型号。返回 nil = 不支持 / 未响应 / 名字为空。
+    /// 在一条已经打开的会话上读一次真实型号。
     /// `awake` = true 表示这条会话刚发过别的请求，接收器已经被唤醒，可跳过预热。
     ///
     /// 2026-11-28 真机补充：接收器偶发回 HID++ 错误帧 `10 01 8F 00 08 08 00`
@@ -370,9 +394,13 @@ enum HIDPPNameReader {
     /// 或上一个会话刚释放、接收器内部资源尚未复位）。这类响应**不是**「不支持」，
     /// 隔几秒重试通常能拿到名字；所以这里最多连试 `transientRetries` 次，
     /// 每次间隔 `transientRetryPause`。
-    fileprivate static func readName(session: HIDPPSession, awake: Bool = false) -> String? {
+    ///
+    /// 2026-11-29：返回值从 `String?` 改成 `HIDPPNameReadResult`，
+    /// 让上层能区分「明确不支持」（别再试）与「暂时读不到」（值得稍后再试）。
+    fileprivate static func readName(session: HIDPPSession, awake: Bool = false) -> HIDPPNameReadResult {
         let transientRetries = 3
         let transientRetryPause: UInt32 = 1_200_000   // 1.2s，微秒
+        var sawTransientError = false
         if !awake {
             for _ in 0..<HIDPPDPISync.warmupRequests {
                 _ = session.requestOnce(0x00, HIDPPDeviceName.getFeature, [0x00, 0x05], timeout: 0.35)
@@ -385,53 +413,67 @@ enum HIDPPNameReader {
             }
             // 错误帧（devIdx 变 0x8F / error flag）：短暂等待后重试，不算失败到底。
             if HIDPPDeviceName.isErrorFrame(feat) {
+                sawTransientError = true
                 if attempt + 1 < transientRetries {
                     usleep(transientRetryPause)
                     continue
                 }
-                return nil
+                break
             }
-            guard let index = HIDPPDeviceName.featureIndex(feat), index > 0 else {
-                return nil   // 明确返回 0 = 不支持，不重试
+            guard let index = HIDPPDeviceName.featureIndex(feat) else {
+                continue   // 报文不合法：当作没响应，等下一轮
+            }
+            guard index > 0 else {
+                return .unsupported   // 明确返回 0 = 不支持，不重试
             }
             _ = session.requestOnce(index, HIDPPDeviceName.getDeviceNameCount, [], timeout: 0.3)
             guard let resp = session.requestOnce(index, HIDPPDeviceName.getDeviceName,
                                                  [0x00], timeout: 0.4) else { continue }
             if let name = HIDPPDeviceName.parse(resp), !HIDPPDeviceName.isGenericName(name) {
-                return name
+                return .name(name)
             }
             // 名字为空 / 串包：重试一次，仍失败就放弃
-            if attempt + 1 >= transientRetries { return nil }
+            if attempt + 1 >= transientRetries { break }
             usleep(transientRetryPause)
         }
-        return nil
+        return sawTransientError ? .transientError : .noResponse
     }
 
     /// 独立补齐缺失的名字（拔插后 / 首次探测时接收器还在睡）。
     /// 用非独占打开，和 App 自己的 DPI 同步长连接可以并存。
     /// 读不到就返回空字典 —— 绝不编造名字。
-    static func readHardwareNames() -> [UInt32: String] {
+    ///
+    /// 2026-11-29：逐个设备分类后归并（`HIDPPNameBatch.merge`），额外返回：
+    ///  · `names`     —— 读到的真实型号
+    ///  · `retryable` —— 是否还有「值得再试」的接收器（暂时读不到 / 错误帧 / 打不开）
+    /// 明确不支持 0x0005 的接收器会被记进缓存，之后不再为它空转。
+    static func readHardwareNames() -> (names: [UInt32: String], retryable: Bool) {
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: 0x046D] as CFDictionary)
         IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         defer { IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone)) }
-        guard let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return [:] }
+        guard let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return ([:], false) }
 
-        var out: [UInt32: String] = [:]
+        var results: [(locationID: UInt32, result: HIDPPNameReadResult)] = []
         for dev in set {
             let page = (IOHIDDeviceGetProperty(dev, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
             guard page == 0xFF00 else { continue }
             let locationID = (IOHIDDeviceGetProperty(dev, "LocationID" as CFString) as? NSNumber)?.uint32Value ?? 0
-            guard locationID != 0,
-                  IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else { continue }
+            guard locationID != 0 else { continue }
+            // 设备打不开（被别的进程独占 / 临时 IOKit 错误）也是「暂时读不到」，
+            // 不能一 `continue` 就当没事 —— 那会让补读循环提前收工。
+            guard IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else {
+                results.append((locationID, .openFailed))
+                continue
+            }
             let session = HIDPPSession(dev: dev)
             session.start()
             defer { session.close() }
-            if let name = readName(session: session), !HIDPPDeviceName.isGenericName(name) {
-                out[locationID] = name
-            }
+            results.append((locationID, readName(session: session)))
         }
-        return out
+        let merged = HIDPPNameBatch.merge(results)
+        for loc in merged.unsupported { HIDPPNameCache.shared.markUnsupported(loc) }
+        return (merged.names, merged.retryable)
     }
 }
 
@@ -524,8 +566,10 @@ public final class LogitechHIDPP: ObservableObject {
     private var isWriting = false
     /// 正在后台补读真实型号：期间要让出连接，读完再恢复 DPI 同步。
     private var isReadingNames = false
-    /// 补读尝试次数上限，避免接收器长期不在时无限重试。
-    private var nameReadAttempts = 0
+    /// 补读的重试节奏（快速 6 次 → 慢速 30 次 × 60 秒）。
+    private var nameRetry = HIDPPNameRetry()
+    /// 已经排了下一次补读，避免定时器与插拔回调叠出并发读。
+    private var nameRefreshScheduled = false
     private var watchSession: HIDPPWatchSession?
     private var syncGeneration = 0
     private var syncFailures = 0
@@ -569,7 +613,8 @@ public final class LogitechHIDPP: ObservableObject {
                 self.statusMessage = "未发现罗技外设"
                 // 罗技设备全拔了：接收器型号缓存也一并清掉，免得对插到同一 USB 口的新鼠标撒谎。
                 HIDPPNameCache.shared.clear()
-                self.nameReadAttempts = 0
+                self.nameRetry.reset()
+                self.nameRefreshScheduled = false
                 self.updateWatch()   // 设备拔了就立刻释放 seize
             }
             return
@@ -589,8 +634,8 @@ public final class LogitechHIDPP: ObservableObject {
         DispatchQueue.main.async {
             self.devices = foundDevices
             self.isConnected = !foundDevices.isEmpty
-            // 插拔过就重置补读次数，新接收器才有机会再读名字。
-            self.nameReadAttempts = 0
+            // 插拔过就重置补读节奏，新接收器才有机会再读名字。
+            self.nameRetry.reset()
             // 不再凭 usagePage 就宣称「支持 HID++ 2.0」——是否支持由真实探测决定。
             self.statusMessage = hasReceiver
                 ? "发现罗技 USB Receiver，正在探测 HID++ DPI 能力…"
@@ -664,40 +709,55 @@ public final class LogitechHIDPP: ObservableObject {
 
     /// 当前还缺名字的接收器数量（按 0xFF00 控制接口的 LocationID 统计）。
     /// 只看控制接口：只有它才对应一只真实的无线鼠标。
+    /// 已被确认「不支持 0x0005」的接收器不计入 —— 再读也不会有名字。
     private func missingNameReceiverCount() -> Int {
         guard let manager = hidManager,
               let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return 0 }
         let cached = HIDPPNameCache.shared.names
+        let unsupported = HIDPPNameCache.shared.unsupportedLocations
         var missing = 0
         for dev in set {
             let page = (IOHIDDeviceGetProperty(dev, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
             guard page == 0xFF00 else { continue }
             let loc = (IOHIDDeviceGetProperty(dev, "LocationID" as CFString) as? NSNumber)?.uint32Value ?? 0
             guard loc != 0 else { continue }
+            if unsupported.contains(loc) { continue }
             if cached[loc] == nil { missing += 1 }
         }
         return missing
     }
 
-    /// 有接收器还没读到名字时，后台补一轮；读不到就隔 3 秒再试，最多 6 次。
+    /// 有接收器还没读到名字时，后台补一轮；读不到就按节奏重试：
+    /// 快速阶段每 3 秒一次、最多 6 次；仍失败转入慢速阶段，每 60 秒一次、最多 30 次（30 分钟），
+    /// 覆盖「接收器从 HID++ Resource Error 自行恢复」这一真机现象（第四十四轮实测）。
+    /// 明确不支持 0x0005 的接收器不再重试（记进缓存）。
     /// 读的时候先让出 DPI 长连接（与写入同一套门禁），避免两条会话互抢报文。
     private func refreshMissingNamesIfNeeded() {
-        guard !isReadingNames, nameReadAttempts < 6 else { return }
-        guard missingNameReceiverCount() > 0 else { return }
-        nameReadAttempts += 1
+        guard !isReadingNames, !nameRefreshScheduled else { return }
+        guard missingNameReceiverCount() > 0 else {
+            nameRetry.reset()
+            return
+        }
+        nameRefreshScheduled = true
         isReadingNames = true
         updateWatch()
         queue.async { [weak self] in
-            let names = HIDPPNameReader.readHardwareNames()
+            let result = HIDPPNameReader.readHardwareNames()
             DispatchQueue.main.async {
                 guard let self else { return }
-                HIDPPNameCache.shared.update(names)
+                HIDPPNameCache.shared.update(result.names)
                 self.isReadingNames = false
+                self.nameRefreshScheduled = false
                 self.updateWatch()
-                if names.isEmpty {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                        self?.refreshMissingNamesIfNeeded()
-                    }
+                guard result.names.isEmpty else {
+                    self.nameRetry.reset()     // 读到了，下一轮从头再来
+                    return
+                }
+                // 全是「明确不支持」的接收器 → 没什么可等，放弃。
+                guard result.retryable else { return }
+                guard let delay = self.nameRetry.nextDelay() else { return }   // 预算用完，放弃
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.refreshMissingNamesIfNeeded()
                 }
             }
         }

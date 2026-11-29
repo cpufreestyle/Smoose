@@ -83,6 +83,87 @@ public enum HIDPPDeviceName {
     }
 }
 
+// MARK: - 真实型号补读：结果分类与重试节奏（2026-11-29）
+//
+// 为什么需要分类：第四十三轮只区分「读到 / 没读到」，于是「设备明确不支持 0x0005」
+// 和「接收器此刻在 Resource Error」被当成同一件事——前者再读一万次也不会有名字，
+// 后者隔一分钟就能恢复。把两者分开，补读循环才能既不停空转、又不轻易放弃。
+//
+// 为什么需要慢速兜底：实测接收器从 Resource Error 恢复后，**正在运行的 App 不会自动重探**
+// （探测只在启动 / 插拔 / 手动「刷新」触发），游戏页就一直停在 "USB Receiver"。
+// 第四十四轮把它记成「已知限制」。本轮给出自动恢复：快速阶段失败后转入慢速阶段，
+// 每分钟再试一次，最多 30 分钟；读到名字立刻停，绝不后台空转。
+public enum HIDPPNameReadResult: Equatable {
+    /// 读到了真实型号
+    case name(String)
+    /// 设备明确不支持 0x0005 —— 再读也不会有，不该重试
+    case unsupported
+    /// 收到 HID++ 错误帧（Resource Error 等）—— 稍后重试通常能好
+    case transientError
+    /// 接收器完全没响应（多半在睡）—— 稍后重试
+    case noResponse
+    /// 设备根本打不开（被别的进程独占 / 临时 IOKit 错误）—— 同样属于「暂时读不到」
+    case openFailed
+
+    /// 是否值得稍后再试一次
+    public var retryable: Bool {
+        switch self {
+        case .name, .unsupported: return false
+        case .transientError, .noResponse, .openFailed: return true
+        }
+    }
+}
+
+/// 把「逐个接收器的补读结果」归并成「读到的型号 / 明确不支持的 / 还要不要重试」。
+/// 纯逻辑，harness 可离线断言。
+public enum HIDPPNameBatch {
+    public static func merge(_ results: [(locationID: UInt32, result: HIDPPNameReadResult)])
+        -> (names: [UInt32: String], unsupported: Set<UInt32>, retryable: Bool) {
+        var names: [UInt32: String] = [:]
+        var unsupported: Set<UInt32> = []
+        var retryable = false
+        for entry in results {
+            switch entry.result {
+            case .name(let name):
+                names[entry.locationID] = name
+            case .unsupported:
+                unsupported.insert(entry.locationID)
+            case .transientError, .noResponse, .openFailed:
+                retryable = true
+            }
+        }
+        return (names, unsupported, retryable)
+    }
+}
+
+/// 名字补读的重试节奏（纯逻辑，便于 harness 反向验证）。
+/// 快速阶段：接收器刚插上 / 刚醒，3 秒一次，最多 6 次。
+/// 慢速阶段：快速阶段全失败（多半是 Resource Error），60 秒一次，最多 30 次（30 分钟）。
+/// 之后彻底放弃，等用户插拔或点「刷新」—— 绝不无限循环。
+public struct HIDPPNameRetry {
+    public static let quickPause: TimeInterval = 3
+    public static let quickAttempts = 6
+    public static let slowPause: TimeInterval = 60
+    public static let slowAttempts = 30
+
+    public private(set) var failures = 0
+    public init() {}
+
+    /// 记录一次失败，返回下一次该等多久；nil = 放弃（已用完预算）。
+    public mutating func nextDelay() -> TimeInterval? {
+        failures += 1
+        if failures <= Self.quickAttempts { return Self.quickPause }
+        if failures <= Self.quickAttempts + Self.slowAttempts { return Self.slowPause }
+        return nil
+    }
+
+    /// 读到名字（或确认设备不支持）后清零，下一轮从头再来。
+    public mutating func reset() { failures = 0 }
+
+    /// 预算是否已经用完
+    public var exhausted: Bool { failures >= Self.quickAttempts + Self.slowAttempts }
+}
+
 public struct HIDPPDPIList: Equatable {
     public let sensorIndex: Int
     public let values: [Int]

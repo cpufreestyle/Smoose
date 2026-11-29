@@ -1707,6 +1707,82 @@ require(HIDPPDeviceName.isErrorFrame([0x10, 0x01, 0x8F, 0x00, 0x08, 0x08, 0x00])
 require(!HIDPPDeviceName.isErrorFrame(h43FeatResp),
         "H43r 正常响应不得被误判为错误帧")
 
+// ---- H44 真实型号补读：结果分类 + 重试节奏（2026-11-29）----
+// 背景：第四十四轮实测「接收器从 HID++ Resource Error 恢复后，正在运行的 App 不会自动重探」，
+// 游戏页就一直停在 "USB Receiver"，必须重启 Smoose 或点「刷新」才恢复。
+// 本轮把「明确不支持 0x0005」和「暂时读不到」分成两类，并给补读加慢速兜底
+// （快速 6 次 × 3 秒 → 慢速 30 次 × 60 秒），恢复后自动换回真实型号。
+require(HIDPPNameReadResult.name("G502 X LIGHTSPEE").retryable == false,
+        "H44a 已经读到名字就不该再重试")
+require(HIDPPNameReadResult.unsupported.retryable == false,
+        "H44b 明确不支持 0x0005 的设备不该重试（再读也不会有名字）")
+require(HIDPPNameReadResult.transientError.retryable == true,
+        "H44c Resource Error 属于暂时失败，必须允许重试")
+require(HIDPPNameReadResult.noResponse.retryable == true,
+        "H44d 接收器无响应（休眠）属于暂时失败，必须允许重试")
+require(HIDPPNameReadResult.openFailed.retryable == true,
+        "H44p 设备打不开（被独占 / 临时 IOKit 错误）也属于暂时失败，必须允许重试")
+
+// H44q-s 逐设备结果的归并
+let h44Merged = HIDPPNameBatch.merge([
+    (locationID: 0x01100000, result: HIDPPNameReadResult.name("G502 X LIGHTSPEE")),
+    (locationID: 0x02200000, result: HIDPPNameReadResult.unsupported),
+    (locationID: 0x03300000, result: HIDPPNameReadResult.openFailed)
+])
+require(h44Merged.names[0x01100000] == "G502 X LIGHTSPEE",
+        "H44q 归并必须保留读到的真实型号")
+require(h44Merged.unsupported.contains(0x02200000),
+        "H44r 明确不支持的接收器必须进 unsupported 集合（之后不再为它空转）")
+require(!h44Merged.unsupported.contains(0x01100000),
+        "H44s 读到名字的接收器不得被标成不支持")
+require(h44Merged.retryable,
+        "H44t 只要还有一个设备暂时读不到，就必须继续重试")
+let h44AllUnsupported = HIDPPNameBatch.merge([
+    (locationID: 0x02200000, result: HIDPPNameReadResult.unsupported)
+])
+require(!h44AllUnsupported.retryable,
+        "H44u 全是「明确不支持」时不得再空转重试")
+
+var h44r = HIDPPNameRetry()
+for i in 1...HIDPPNameRetry.quickAttempts {
+    require(h44r.nextDelay() == HIDPPNameRetry.quickPause,
+            "H44e 快速阶段第 \(i) 次失败必须等 \(HIDPPNameRetry.quickPause) 秒")
+}
+require(h44r.nextDelay() == HIDPPNameRetry.slowPause,
+        "H44f 快速阶段用完必须转入每分钟一次的慢速兜底")
+for i in 1...(HIDPPNameRetry.slowAttempts - 1) {
+    require(h44r.nextDelay() == HIDPPNameRetry.slowPause,
+            "H44g 慢速阶段第 \(i) 次必须仍等 \(HIDPPNameRetry.slowPause) 秒")
+}
+require(h44r.exhausted,
+        "H44h 预算（6 次快速 + 30 次慢速）用完必须判定为耗尽")
+require(h44r.nextDelay() == nil,
+        "H44i 预算用完必须返回 nil（放弃，绝不无限重试）")
+h44r.reset()
+require(h44r.nextDelay() == HIDPPNameRetry.quickPause,
+        "H44j reset 后必须从头走快速阶段")
+require(h44r.failures == 1,
+        "H44k reset 后计数必须归零重来")
+
+// H44l-n 界面提示的判据（纯逻辑，不碰硬件）
+require(HardwareNameResolver.hasPendingReceiver(
+            deviceNames: [("USB Receiver", 0x01100000)],
+            receiverNames: [:]),
+        "H44l 接收器没读到真实型号时必须判定为「待补读」")
+require(!HardwareNameResolver.hasPendingReceiver(
+            deviceNames: [("USB Receiver", 0x01100000)],
+            receiverNames: [0x01100000: "G502 X LIGHTSPEE"]),
+        "H44m 已经读到真实型号时不得再提示待补读")
+require(!HardwareNameResolver.hasPendingReceiver(
+            deviceNames: [("Rival Gaming Mouse", 0x02200000)],
+            receiverNames: [:]),
+        "H44n 非接收器设备没有真实型号可读，不该提示待补读")
+require(HardwareNameResolver.hasPendingReceiver(
+            deviceNames: [("Rival Gaming Mouse", 0x02200000),
+                          ("usb receiver", 0x01100000)],
+            receiverNames: [:]),
+        "H44o 接收器名大小写不同也要能识别")
+
 if failures == 0 { print("H-OK") } else { exit(1) }
 HSWIFT
 if "$SWIFTC" $SMOOSE_SWIFT_EXTRA -Onone -sdk "$SDK" -target arm64-apple-macos14.0 -I Sources -o "$WORK/h" \
@@ -1794,6 +1870,92 @@ SMOOSE_H_REAL="/Applications/Smoose.app" "$WORK/h43m2" 2>&1)" || H43M2RC=$?
   fi
 else
   bad "H43_MUT2 编译失败$(tail -3 "$WORK/h43m2.log")"
+fi
+
+# ---- H44_W: 补读重试必须真的接在控制器上（接线守卫，不是纯函数自嗨）----
+# 纯逻辑断言只能证明 HIDPPNameRetry 本身对；下面这几条证明控制器真的用了它：
+# 慢速兜底、unsupported 免重试、失败后才排下一次。
+if /usr/bin/grep -q 'nameRetry.nextDelay()' Sources/LogitechHIDPP.swift \
+   && /usr/bin/grep -q 'result.retryable' Sources/LogitechHIDPP.swift \
+   && /usr/bin/grep -q 'markUnsupported' Sources/LogitechHIDPP.swift \
+   && /usr/bin/grep -q 'unsupportedLocations' Sources/LogitechHIDPP.swift \
+   && /usr/bin/grep -q 'Self.slowPause' Sources/HIDPPProtocol.swift; then
+  ok "H44_W 补读慢速兜底 / 不支持免重试 / 失败续排（接线）"
+else
+  bad "H44_W 控制器没接上补读重试（HIDPPNameRetry 只是摆设）"
+fi
+
+# ---- H44_MUT: 重试节奏的负例变异（2026-11-29）----
+# 证明 H44e–H44k 真的会因为「节奏写错」而变红。
+/bin/mkdir -p "$WORK/h44mut"
+H44COMPILE() {  # $1=变异源码目录 $2=输出
+  "$SWIFTC" $SMOOSE_SWIFT_EXTRA -Onone -sdk "$SDK" -target arm64-apple-macos14.0 -I Sources -o "$2" \
+    Sources/Model.swift Sources/Actions.swift Sources/ScrollAxis.swift Sources/PointerController.swift \
+    Sources/ScrollPhases.swift \
+    Sources/ScrollEngine.swift Sources/DeviceAttribution.swift Sources/UpdateModel.swift Sources/Updater.swift Sources/Views.swift Sources/HelpText.swift Sources/SettingsLauncher.swift \
+    Sources/App.swift Sources/CursorZoom.swift Sources/LogitechHIDPP.swift "$1/HIDPPProtocol.swift" "$1/GamePerf.swift" \
+    Sources/TouchEvents.c "$WORK/main.swift"
+}
+
+# M1：慢速阶段被写成 3 秒（等于没有慢速兜底）→ H44f / H44g 必须红
+/bin/cp Sources/GamePerf.swift "$WORK/h44mut/GamePerf.swift"
+/usr/bin/sed 's|^        if failures <= Self.quickAttempts + Self.slowAttempts { return Self.slowPause }$|        if failures <= Self.quickAttempts + Self.slowAttempts { return Self.quickPause } // MUTANT|' \
+    Sources/HIDPPProtocol.swift > "$WORK/h44mut/HIDPPProtocol.swift"
+if ! /usr/bin/grep -q 'MUTANT' "$WORK/h44mut/HIDPPProtocol.swift"; then
+  bad "H44_MUT 变异注入失败（前置没造出来，不能算验证过）"
+elif H44COMPILE "$WORK/h44mut" "$WORK/h44m1" 2>"$WORK/h44m1.log"; then
+  H44M1RC=0
+  H44M1OUT="$(SMOOSE_H_ADHOC="$HADHOC" SMOOSE_H_TAMPER="$HTAMPER" \
+SMOOSE_H_REAL="/Applications/Smoose.app" "$WORK/h44m1" 2>&1)" || H44M1RC=$?
+  H44M1MISSES=""
+  for CASE in H44f H44g; do
+    /bin/echo "$H44M1OUT" | grep -q "^FAIL $CASE" || H44M1MISSES="$H44M1MISSES $CASE"
+  done
+  if [ "$H44M1RC" = "0" ] || [ -n "$H44M1MISSES" ]; then
+    bad "H44_MUT 没有慢速兜底没被抓红(rc=$H44M1RC 漏报:$H44M1MISSES)"
+  else
+    ok "H44_MUT 变异验证（慢速兜底被写成 3 秒会被 H44f/H44g 抓红）"
+  fi
+else
+  bad "H44_MUT 编译失败$(tail -3 "$WORK/h44m1.log")"
+fi
+
+# M2：快速阶段被写成 60 秒（把慢速当快速用）→ H44e 必须红
+/bin/cp Sources/GamePerf.swift "$WORK/h44mut/GamePerf.swift"
+/usr/bin/sed 's|^        if failures <= Self.quickAttempts { return Self.quickPause }$|        if failures <= Self.quickAttempts { return Self.slowPause } // MUTANT|' \
+    Sources/HIDPPProtocol.swift > "$WORK/h44mut/HIDPPProtocol.swift"
+if ! /usr/bin/grep -q 'MUTANT' "$WORK/h44mut/HIDPPProtocol.swift"; then
+  bad "H44_MUT2 变异注入失败（前置没造出来，不能算验证过）"
+elif H44COMPILE "$WORK/h44mut" "$WORK/h44m2" 2>"$WORK/h44m2.log"; then
+  H44M2RC=0
+  H44M2OUT="$(SMOOSE_H_ADHOC="$HADHOC" SMOOSE_H_TAMPER="$HTAMPER" \
+SMOOSE_H_REAL="/Applications/Smoose.app" "$WORK/h44m2" 2>&1)" || H44M2RC=$?
+  if [ "$H44M2RC" = "0" ] || ! /bin/echo "$H44M2OUT" | grep -q "^FAIL H44e"; then
+    bad "H44_MUT2 快速阶段节奏写错没被抓红(rc=$H44M2RC)"
+  else
+    ok "H44_MUT2 变异验证（快速阶段节奏写错会被 H44e 抓红）"
+  fi
+else
+  bad "H44_MUT2 编译失败$(tail -3 "$WORK/h44m2.log")"
+fi
+
+# M3：界面永远不提示「待补读」→ H44l 必须红
+/usr/bin/sed 's|^        deviceNames.contains { entry in$|        _ = deviceNames; return false; // MUTANT\n        deviceNames.contains { entry in|' \
+    Sources/GamePerf.swift > "$WORK/h44mut/GamePerf.swift"
+/bin/cp Sources/HIDPPProtocol.swift "$WORK/h44mut/HIDPPProtocol.swift"
+if ! /usr/bin/grep -q 'MUTANT' "$WORK/h44mut/GamePerf.swift"; then
+  bad "H44_MUT3 变异注入失败（前置没造出来，不能算验证过）"
+elif H44COMPILE "$WORK/h44mut" "$WORK/h44m3" 2>"$WORK/h44m3.log"; then
+  H44M3RC=0
+  H44M3OUT="$(SMOOSE_H_ADHOC="$HADHOC" SMOOSE_H_TAMPER="$HTAMPER" \
+SMOOSE_H_REAL="/Applications/Smoose.app" "$WORK/h44m3" 2>&1)" || H44M3RC=$?
+  if [ "$H44M3RC" = "0" ] || ! /bin/echo "$H44M3OUT" | grep -q "^FAIL H44l"; then
+    bad "H44_MUT3 界面不提示待补读没被抓红(rc=$H44M3RC)"
+  else
+    ok "H44_MUT3 变异验证（界面不提示待补读会被 H44l 抓红）"
+  fi
+else
+  bad "H44_MUT3 编译失败$(tail -3 "$WORK/h44m3.log")"
 fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="

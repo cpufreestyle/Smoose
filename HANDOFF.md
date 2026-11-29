@@ -6,6 +6,46 @@
 >
 > 本文档面向接手维护的开发者，记录架构、能力、关键坑、构建方式与未决项。
 >
+> **2026-11-29 第四十五轮（用户「读取交接 继续」→ 接收器恢复后自动回填真实型号；PASS=115 FAIL=0，已部署，未发版）**：
+> 起点是第四十四轮记下的已知限制：**接收器从 HID++ Resource Error 恢复后，正在运行的 App 不会自动重探**，
+> 游戏页会一直停在 `USB Receiver`，必须重启 Smoose 或点「刷新」。本轮把它做成自动恢复。
+> **根因**：补读循环只有「3 秒 × 6 次」的快速重试，失败到底就彻底放弃；
+> 而且「设备明确不支持 0x0005」和「此刻暂时读不到」被当成同一件事 ——
+> 前者再读一万次也不会有名字，后者隔一分钟就能好。
+> **改动**：
+> ① `Sources/HIDPPProtocol.swift` 新增纯逻辑三层：`HIDPPNameReadResult`
+> （`name` / `unsupported` / `transientError` / `noResponse` / `openFailed`，并给 `retryable` 判定）、
+> `HIDPPNameBatch.merge`（逐设备结果归并成「名字 / 明确不支持 / 要不要重试」）、
+> `HIDPPNameRetry`（快速 6 次 × 3 秒 → 慢速 30 次 × 60 秒；预算用完返回 `nil`，绝不无限重试）。
+> ② `Sources/LogitechHIDPP.swift`：`readName` 改返回分类结果；`readHardwareNames` 逐设备分类后归并；
+> `HIDPPNameCache` 增 `unsupportedLocations`（明确不支持的不再为它空转）；
+> 控制器改用 `HIDPPNameRetry` 节奏，**失败才排下一次**，读到名字立刻清零重来。
+> ③ `Sources/GamePerf.swift` 增 `HardwareNameResolver.hasPendingReceiver`；
+> `Sources/Views.swift` 游戏页在「有接收器还没读到真实型号」时给出一行说明（自动重试节奏、恢复后自动换名）。
+> **本轮探针实验带出的一个真缺口**（不是原计划内的）：设备**打不开**（被独占 / 临时 IOKit 错误）时，
+> 旧代码直接 `continue` 当成「没这个设备」，会被归并成「没什么可等」→ 补读循环提前收工。
+> 现已归为 `.openFailed`（可重试），并由 H44p–H44u 钉住。
+> **真机事实**：`Probe/HIDPPNameProbe.swift`（新）实测 0xFF00 控制接口只有 PID `0xc547` /
+> LocationID `0x01100000` / Product `USB Receiver`，补读得 `G502 X LIGHTSPEE`、`retryable=false`；
+> `Probe/HIDPPNameRetryProbe.swift`（新）用另一个进程独占该接口 25 秒后，本进程补读**仍然成功**
+> —— 说明「Windows 接收器独占」那套认知在 macOS 不成立（IOKit 允许多 client 打开同一 HID 设备），
+> 因此**无法**用独占方式人为复现 Resource Error。
+> **harness**：H44a–H44u（结果分类 / 重试节奏 / 预算耗尽 / 归并 / 界面判据）+ `H44_W` 接线守卫
+> + 三趟变异（慢速写成 3 秒 → H44f/H44g 红；快速写成 60 秒 → H44e 红；界面不提示 → H44l 红）。
+> 全量 `SMOOSE_SWIFT_EXTRA=-disable-sandbox ./run_tests.sh` → **PASS=115 FAIL=0**（原 111）。
+> **部署**：`/Applications/Smoose.app` = 1.5.0 / build 14，Mach-O sha256 `f0c921dc4d38276ff301323f866e7bef41b6bf83690bcb1988e99122d334062d`，
+> `codesign --verify --deep --strict` 通过、`TeamIdentifier=6U2DQJ6Z2N`、pid 98400、
+> 系统级 TCC `kTCCServiceAccessibility|app.smoose.macos|2` 保留；旧包备份在
+> `docs/backups/Smoose.app.prev-1.5.0-20261129_*.app`。
+> **真机验收**：游戏页截图 OCR 读出首行 `G502 X LIGHTSPEE`，无 `USB Receiver` 行，
+> 也没有出现「还没读到真实型号」的提示（名字已读到 → 提示不出现，判据方向正确）。
+> **边界**：Resource Error 那一帧本轮**没能在真机上复现**（接收器当前健康），
+> 所以「错误帧 → 自动回填」的端到端行为由纯逻辑断言 + 接线守卫 + 变异验证守住，**不是现场跑出来的**；
+> 且慢速档是 60 秒一次，接收器恢复后最长要等一分钟才回填名字。
+> **本轮未发版、未改版本号**；线上仍是 v1.5.0。
+> 下一轮建议：发 v1.5.1 —— 自 v1.5.0（11-14）以来累计了不少未发布改动
+> （可用性改造 / 每应用模板修复 / 后台监听退出修复 / 真实硬件名 + 本轮自动回填）。
+>
 > **2026-11-29 第四十四轮（用户「更新交接」→ 文档对齐实况；PASS=111 FAIL=0，未发版，未改源码）**：
 > 本轮只做「交接文档 ↔ 当前源码 / 本机 / 线上」对齐，所有数字重新取证，不沿用旧值。
 > ① 本机实测：`/Applications/Smoose.app` = **1.5.0 / build 14**，Mach-O sha256
@@ -1731,11 +1771,16 @@ CONNECT 直接回 503 / TLS 握手 EOF。实测：`git clone` 第 7 次成功、
   - **设备型号名（2026-11-28）**：游戏页的「真实硬件名」只对罗技 HID++ 接收器生效（读特性 `0x0005`）；
     其它厂商若系统 `Product` 就是真名（如 SteelSeries `Rival Gaming Mouse`）本来就对，不支持 `0x0005` 的一律回退系统名。
     接收器休眠时首次可能读不到，App 会隔 3 秒补读、最多 6 次，仍失败就显示 `USB Receiver`。
-  - **接收器从 HID++ 错误态恢复后不会自动重探（2026-11-29 实测）**：接收器进入 Resource Error
-    （`10 01 8F 00 08 08 00`，0x8F=error / 0x08=Resource Error）时，所有 HID++ 请求都失败。
-    物理拔插接收器即可恢复，但**正在运行的 App 不会自己发现**——探测只在启动、设备插拔回调、
-    或用户点「刷新」时触发。实测重启 Smoose 后游戏页立刻显示 `G502 X LIGHTSPEE`。
-    这是刻意保留的行为（避免后台反复 seize 干扰 G HUB / Logi Options+），不是 bug。
+  - **接收器从 HID++ 错误态恢复后不会自动重探（2026-11-29 实测；2026-11-29 第四十五轮已改为自动回填）**：
+    接收器进入 Resource Error（`10 01 8F 00 08 08 00`，0x8F=error / 0x08=Resource Error）时，所有 HID++ 请求都失败。
+    旧行为：物理拔插接收器即可恢复，但**正在运行的 App 不会自己发现**——探测只在启动、设备插拔回调、
+    或用户点「刷新」时触发，游戏页会一直停在 `USB Receiver`。
+    **现行为（第四十五轮）**：补读循环自带节奏——快速 3 秒一次共 6 次，之后转入慢速 60 秒一次、最长 30 分钟；
+    接收器一恢复就自动把真实型号回填进游戏页，**不用重启**。明确不支持 HID++ 0x0005 的接收器
+    （`GET_FEATURE(0x0005)` 回 index 0）会被记下，之后不再为它空转。
+    仍需手动干预的边界：慢速档最长 30 分钟，之后要靠插拔设备或点「刷新」触发新一轮探测。
+    ⚠️ 慢速档是**每分钟**一次，接收器恢复后最长要等一分钟才回填 —— 这是刻意的低干扰取舍
+    （频繁 seize / 频繁读会干扰 G HUB / Logi Options+）。
   - 输入法切换跟随等 Mos 附属功能维持不做（不属于鼠标增强主线）。
   - ~~更新替换后若签名身份变化无提示~~ **2026-10-31 已修（P2）**：`Updater.signingAuthority` 提取新旧 bundle 的叶子证书 Authority，
     若发生变更则在重启就绪视图中明确提示「新版本签名证书变更，重启后 macOS 可能会撤销辅助功能权限，届时需在系统设置中重新勾选」，并在 harness 中由 H29–H30 守住。

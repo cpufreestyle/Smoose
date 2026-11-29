@@ -241,6 +241,19 @@ enum HardwareNameResolver {
         return DeviceLabel.disambiguate(real, productID: productID,
                                         locationID: locationID, ambiguous: ambiguous)
     }
+
+    /// 是否有接收器还没读到真实型号（2026-11-29）。
+    ///
+    /// 判据：设备名里带 "Receiver"（罗技接收器在 IORegistry 里恒为 "USB Receiver"），
+    /// 且该行的 LocationID 在真实型号缓存里没有条目。
+    /// 命中时界面提示「会自动重试」，免得用户以为功能坏了。
+    static func hasPendingReceiver(deviceNames: [(name: String, locationID: UInt32)],
+                                    receiverNames: [UInt32: String]) -> Bool {
+        deviceNames.contains { entry in
+            entry.name.localizedCaseInsensitiveContains("Receiver")
+                && receiverNames[entry.locationID] == nil
+        }
+    }
 }
 
 /// 从 IORegistry 读上报间隔。

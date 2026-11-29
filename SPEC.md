@@ -1719,3 +1719,58 @@ README / SPEC 里的 `PASS=104`；README 编译单元清单补 `DeviceAttributio
 **接收器恢复实况**：上一轮记录的 `10 01 8F 00 08 08 00`（Resource Error）已随物理拔插恢复，
 `GET_FEATURE(0x2201)` 重新返回 `featureIndex=7`。但**恢复后正在运行的 App 不会自动重探**，
 实测需重启 Smoose 或点「刷新」，之后游戏页才显示 `G502 X LIGHTSPEE`。该限制已写入 HANDOFF §7。
+
+## 53. 接收器恢复后自动回填真实型号（2026-11-29）
+
+**问题（第四十四轮实测）**：接收器从 HID++ Resource Error（`10 01 8F 00 08 08 00`）恢复后，
+正在运行的 App 不会自动重探 —— 探测只在启动 / 设备插拔回调 / 用户点「刷新」时触发，
+游戏页一直停在 `USB Receiver`，必须重启 Smoose。
+
+**根因**：补读循环只有「3 秒 × 6 次」的快速重试，失败到底就彻底放弃；且「设备明确不支持
+0x0005」与「此刻暂时读不到」被混为一谈 —— 前者再读一万次也没有名字，后者隔一分钟就能好。
+
+**契约（§53.1 结果分类）**：一次补读尝试的结论必须是五选一，且只有「明确不支持」不可重试：
+
+| 结果 | 含义 | 可重试 |
+| --- | --- | --- |
+| `name(String)` | 读到真实型号 | 否 |
+| `unsupported` | `GET_FEATURE(0x0005)` 回 index 0 = 设备不支持 | 否 |
+| `transientError` | 收到 HID++ 错误帧（0x8F / Resource Error） | 是 |
+| `noResponse` | 接收器没响应（多半在睡） | 是 |
+| `openFailed` | 设备打不开（被独占 / 临时 IOKit 错误） | 是 |
+
+**§53.2 归并**：逐设备结果用 `HIDPPNameBatch.merge` 归并成「名字字典 / 明确不支持集合 / 要不要重试」。
+只要还有一个设备属于可重试类，就必须继续重试；全是「明确不支持」时立即停止，不再空转。
+
+**§53.3 节奏**：`HIDPPNameRetry` —— 快速阶段 3 秒一次共 6 次；慢速阶段 60 秒一次共 30 次（30 分钟）；
+预算用完返回 `nil`（放弃，绝不无限重试）。读到名字立即 `reset()` 从头再来。
+慢速档刻意低频：频繁独占 / 频繁读会干扰 G HUB 与 Logi Options+。
+
+**§53.4 缓存**：`HIDPPNameCache` 增 `unsupportedLocations` —— 明确不支持的接收器不再计入
+「还缺名字的接收器数」，因此不会为它空转；拔光设备时与名字一起清空。
+
+**§53.5 界面**：游戏页在有接收器还没读到真实型号时给一行说明
+（`HardwareNameResolver.hasPendingReceiver` 判据：设备名含 "Receiver" 且该 LocationID 在缓存里没有条目），
+写清重试节奏与「恢复后自动换名、不用重启」，避免用户误以为功能坏了。
+
+**§53.6 不变式**：
+- 读失败绝不覆盖已读到的名字（`HIDPPNameCache.update` 只写新值，不删旧值）。
+- 绝不编造名字：读不到就是读不到，界面回退系统 `Product` 名。
+- 「明确不支持」只影响**这个名字**的补读，绝不影响 DPI 能力探测（`0x2201` 是另一条链路）。
+
+**验收**：
+- harness：H44a–H44u（分类 / 节奏 / 预算 / 归并 / 界面判据）+ `H44_W` 接线守卫 +
+  三趟变异（慢速写成 3 秒 → H44f/H44g 红；快速写成 60 秒 → H44e 红；界面不提示 → H44l 红）。
+  全量 `PASS=115 FAIL=0`。
+- 真机：`Probe/HIDPPNameProbe.swift` 读出 PID `0xc547` / LocationID `0x01100000` /
+  `G502 X LIGHTSPEE`，`retryable=false`；部署后游戏页 OCR 首行 `G502 X LIGHTSPEE`，
+  无 `USB Receiver` 行，且未出现「还没读到真实型号」提示（名字已读到 → 提示不出现）。
+- **未验证**：Resource Error 那一帧本轮没能在真机复现（接收器健康），
+  「错误帧 → 自动回填」的端到端行为由逻辑断言 + 接线守卫 + 变异守住，非现场跑出。
+  另实测「另一进程独占 0xFF00 接口」在本机**不会**阻断读取（IOKit 允许多 client 打开同一 HID 设备），
+  因此无法用独占方式人为制造该错误态。
+
+**部署**：`/Applications/Smoose.app` = 1.5.0 / build 14，
+Mach-O sha256 `f0c921dc4d38276ff301323f866e7bef41b6bf83690bcb1988e99122d334062d`，
+`codesign --verify --deep --strict` 通过、`TeamIdentifier=6U2DQJ6Z2N`、pid 98400、
+TCC `kTCCServiceAccessibility|app.smoose.macos|2` 保留。未发版。

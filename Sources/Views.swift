@@ -1016,6 +1016,17 @@ struct GamePerfTab: View {
                 Text("出现多行同名（例如两个都叫 USB Receiver）不是重复：系统给不同接收器的名字相同，"
                      + "只有 PID / USB 位置能区分。同名行会带上后缀，对应的是插在不同 USB 口上的不同设备。")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
+                // 2026-11-29：接收器可能正处于 HID++ Resource Error 或休眠，此时读不到真实型号。
+                // Smoose 会自己按节奏重试（先 3 秒 × 6 次，再 1 分钟 × 30 次），恢复后这行自动换真名，
+                // 不需要重启 —— 所以明确告诉用户「等一会儿就好」，免得以为功能坏了。
+                if HardwareNameResolver.hasPendingReceiver(
+                    deviceNames: probe.devices.map { ($0.name, $0.locationID) },
+                    receiverNames: probe.hardwareNames) {
+                    Text("有接收器还没读到真实型号（可能正处在 HID++ Resource Error 或休眠）。"
+                         + "Smoose 会自动重试：先每 3 秒一次共 6 次，再每分钟一次最长 30 分钟；"
+                         + "接收器恢复后这一行会自动换成真实型号，不用重启。")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
             }
 
             Section("实时指标（2 秒滚动窗口）") {
