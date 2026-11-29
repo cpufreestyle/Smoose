@@ -229,19 +229,6 @@ enum HardwareNameResolver {
         HIDPPDeviceName.isGenericName(name)
     }
 
-    /// 一行标题：真实名优先；同名行仍追加 PID / USB 位置消歧。
-    static func displayTitle(receiverNames: [UInt32: String],
-                             name: String,
-                             productID: UInt32,
-                             locationID: UInt32,
-                             ambiguous: Bool) -> String {
-        let real = resolve(receiverNames: receiverNames,
-                           locationID: locationID,
-                           fallbackName: name)
-        return DeviceLabel.disambiguate(real, productID: productID,
-                                        locationID: locationID, ambiguous: ambiguous)
-    }
-
     /// 是否有接收器还没读到真实型号（2026-11-29）。
     ///
     /// 判据：设备名里带 "Receiver"（罗技接收器在 IORegistry 里恒为 "USB Receiver"），

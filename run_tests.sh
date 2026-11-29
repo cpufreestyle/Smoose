@@ -1660,19 +1660,25 @@ require(HardwareNameResolver.isGenericReceiverName("usb receiver"),
         "H43f 通用名判定必须大小写不敏感")
 require(!HardwareNameResolver.isGenericReceiverName("G502 X LIGHTSPEE"),
         "H43g 真实型号不能被当成通用名")
-require(HardwareNameResolver.displayTitle(receiverNames: [0x01100000: "G502 X LIGHTSPEE"],
-                                          name: "USB Receiver", productID: 50503,
-                                          locationID: 0x01100000, ambiguous: false)
+// 2026-11-30 精简：老接口 displayTitle(…ambiguous:) 已被 displayTitles 取代
+// （应用与游戏页都走列表级口径），这里一并迁移，别让死代码靠断言续命。
+require(HardwareNameResolver.displayTitles(receiverNames: [0x01100000: "G502 X LIGHTSPEE"],
+                                           devices: [(name: "USB Receiver", locationID: 0x01100000,
+                                                       productID: 50503)])[0]
         == "G502 X LIGHTSPEE",
         "H43h 展示标题优先用真实名")
-require(HardwareNameResolver.displayTitle(receiverNames: [0x01100000: "G502 X LIGHTSPEE"],
-                                          name: "USB Receiver", productID: 50503,
-                                          locationID: 0x01100000, ambiguous: true)
+require(HardwareNameResolver.displayTitles(receiverNames: [0x01100000: "G502 X LIGHTSPEE"],
+                                           devices: [(name: "USB Receiver", locationID: 0x01100000,
+                                                       productID: 50503),
+                                                     (name: "USB Receiver", locationID: 0x03100000,
+                                                       productID: 50503)])[0]
         == "G502 X LIGHTSPEE（PID 50503）",
         "H43i 同名行仍要追加 PID 消歧后缀")
-require(HardwareNameResolver.displayTitle(receiverNames: [:],
-                                          name: "USB Receiver", productID: 50503,
-                                          locationID: 0x01100000, ambiguous: true)
+require(HardwareNameResolver.displayTitles(receiverNames: [:],
+                                           devices: [(name: "USB Receiver", locationID: 0x01100000,
+                                                       productID: 50503),
+                                                     (name: "USB Receiver", locationID: 0x03100000,
+                                                       productID: 50503)])[0]
         == "USB Receiver（PID 50503）",
         "H43j 读不到真实名时保持旧的消歧行为")
 
@@ -2255,6 +2261,19 @@ H49WFAILS=""
 /bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'private var originals' || H49WFAILS="$H49WFAILS H49Wc"
 /bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '还没写进鼠标' || H49WFAILS="$H49WFAILS H49Wd"
 if [ -z "$H49WFAILS" ]; then ok "H49_W 待写入提示（改动计数 / 状态行 / 原始字节比对）"; else bad "H49_W 待写入提示没接上$H49WFAILS"; fi
+
+echo "== H50_W: 精简与资源释放接线（2026-11-30 第五十一轮）=="
+# ① 设备枚举样板必须只有一份（以前抄了 5 遍，其中 2 遍忘了关 manager → 真实泄漏）；
+# ② 独占打开的设备必须用**相同的 options** 关闭（否则 seize 没释放，设备一直被占着）；
+# ③ 设置窗关掉后要能释放内容（实测开一次窗常驻 +13.4MB 且不释放）。
+H50WFAILS=""
+H50MANAGER="$(/usr/bin/grep -c 'IOHIDManagerCreate' "$ROOT/Sources/LogitechHIDPP.swift")"
+if [ "$H50MANAGER" != "2" ]; then H50WFAILS="$H50WFAILS H50Wa(枚举样板应只剩 helper + 常驻 manager，实际 $H50MANAGER)"; fi
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func withLogitechHIDDevices' || H50WFAILS="$H50WFAILS H50Wb"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'IOHIDDeviceClose(dev, openOptions)' || H50WFAILS="$H50WFAILS H50Wc"
+/bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'scheduleSettingsContentRelease' || H50WFAILS="$H50WFAILS H50Wd"
+/bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'w.contentView = nil' || H50WFAILS="$H50WFAILS H50We"
+if [ -z "$H50WFAILS" ]; then ok "H50_W 精简与资源释放（枚举统一 / 同 options 关闭 / 关窗释放内容）"; else bad "H50_W$H50WFAILS"; fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
 # 背景（用户 2026-11-06 反馈「鼠标静置后再动起步发黏、慢慢恢复正常」）：

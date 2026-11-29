@@ -9,6 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// 手动管理的设置窗口。SwiftUI Settings 场景的窗口一关就永远死掉（showSettingsWindow: 失效），
     /// 所以改用 NSWindow + NSHostingView，关闭时只停留隐藏。
     private var settingsWindow: NSWindow?
+    /// 关窗后延迟释放设置窗内容（见 windowShouldClose 的说明）。
+    private var contentReleaseTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 单实例保护（myMouseMagic AppDelegate 的 alreadyRunning 模式）：
@@ -120,6 +122,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// showSettingsWindow: 再也叫不回来（实测）。这里关闭时只 orderOut，窗口对象一直活着。
     private func openSettingsWindow() {
         if let w = settingsWindow {
+            // 上一次关窗后如果已经释放了内容（省内存），这里重建。
+            if w.contentView == nil {
+                w.contentView = makeSettingsContent()
+            }
+            contentReleaseTimer?.invalidate()
+            contentReleaseTimer = nil
             w.makeKeyAndOrderFront(nil)
             w.orderFrontRegardless()
             NSApp.activate(ignoringOtherApps: true)
@@ -143,12 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         w.isMovableByWindowBackground = false
         w.isReleasedWhenClosed = false
         w.delegate = self
-        w.contentView = NSHostingView(rootView:
-            SettingsWindow()
-                .environmentObject(Preferences.shared)
-                .environmentObject(ActiveAppInfo.shared)
-                .environmentObject(Monitor.shared)
-        )
+        w.contentView = makeSettingsContent()
         w.center()
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -162,10 +165,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// 点关闭按钮时只隐藏窗口，不销毁 —— 这样下次双击图标还能叫回来。
+    ///
+    /// 2026-11-30 内存优化：窗口对象留着，但**内容（SwiftUI 视图树）在关窗 60 秒后拆掉**。
+    /// 实测：开一次设置窗常驻内存 +13.4MB（49.1 → 62.5MB），关窗后**一直不释放**；
+    /// 拆掉内容后能把这 13MB 还回去。延迟 60 秒是为了「关一下又开」时不至于重置
+    /// 标签页 / 展开状态 —— 拆了就重建，所以拖长一点更划算。
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         sender.orderOut(nil)
         LogitechHIDPP.shared.setSettingsVisible(false)
+        scheduleSettingsContentRelease()
         return false
+    }
+
+    /// 设置窗的内容（SwiftUI 视图树）。
+    private func makeSettingsContent() -> NSView {
+        NSHostingView(rootView:
+            SettingsWindow()
+                .environmentObject(Preferences.shared)
+                .environmentObject(ActiveAppInfo.shared)
+                .environmentObject(Monitor.shared)
+        )
+    }
+
+    /// 延迟释放设置窗内容；期间若又打开则取消。
+    private func scheduleSettingsContentRelease() {
+        contentReleaseTimer?.invalidate()
+        contentReleaseTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: false) { [weak self] _ in
+            guard let self, let w = self.settingsWindow, !w.isVisible else { return }
+            w.contentView = nil
+            self.contentReleaseTimer = nil
+        }
     }
 
     /// 冷启动时判断是否打开设置窗口。

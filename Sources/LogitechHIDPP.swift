@@ -72,12 +72,18 @@ public enum HIDPPDPISync {
 
 private final class HIDPPSession {
     let dev: IOHIDDevice
+    /// 打开这个设备时用的 options。
+    /// IOHIDDeviceClose **必须用与 IOHIDDeviceOpen 相同的 options**：
+    /// 之前一律用 None 关闭，独占（Seize）打开的设备就**没被真正释放** ——
+    /// 设备一直被占着（别的 App 打不开），IOKit 侧的每 client 分配也不会回收。
+    private let openOptions: IOOptionBits
     private let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
     private var responses: [[UInt8]] = []
     private var ctx: UnsafeMutableRawPointer?
 
-    init(dev: IOHIDDevice) {
+    init(dev: IOHIDDevice, options: IOOptionBits = IOOptionBits(kIOHIDOptionsTypeNone)) {
         self.dev = dev
+        self.openOptions = options
         buf.initialize(repeating: 0, count: 64)
         ctx = Unmanaged.passUnretained(self).toOpaque()
     }
@@ -148,7 +154,28 @@ private final class HIDPPSession {
 
     func close() {
         IOHIDDeviceUnscheduleFromRunLoop(dev, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
-        IOHIDDeviceClose(dev, IOOptionBits(kIOHIDOptionsTypeNone))
+        IOHIDDeviceClose(dev, openOptions)
+    }
+}
+
+/// 枚举罗技 HID 设备（临时 manager，**用完即关**）。
+///
+/// 2026-11-30 精简：这段样板以前在文件里抄了 5 遍，其中 2 遍**忘了关 manager**
+/// （探测路径与写 DPI 路径），属于真实的资源泄漏 —— 现在只有这一份，漏关不可能再发生。
+private func withLogitechHIDDevices<T>(_ body: (Set<IOHIDDevice>) -> T?) -> T? {
+    let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+    IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: 0x046D] as CFDictionary)
+    IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+    defer { IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone)) }
+    guard let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return nil }
+    return body(set)
+}
+
+/// 只保留 HID++ 控制接口（usage page 0xFF00）—— 板载档位 / DPI / 名字都走它。
+private func hidppControlInterfaces(_ set: Set<IOHIDDevice>) -> [IOHIDDevice] {
+    set.filter {
+        let page = (IOHIDDeviceGetProperty($0, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
+        return page == 0xFF00
     }
 }
 
@@ -195,10 +222,7 @@ private final class HIDPPWatchSession {
             lock.lock(); finished = true; lock.unlock()
             done.signal()
         }
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: 0x046D] as CFDictionary)
-        IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        guard let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else {
+        guard let set = withLogitechHIDDevices({ $0 }) else {
             onReading(nil); return
         }
         var target: IOHIDDevice?
@@ -263,14 +287,8 @@ enum HIDPPProbeOutcome {
 private enum HIDPPProbe {
     /// 在后台线程完整跑一遍探测。自己枚举设备，避免跨线程传 IOHIDDevice。
     static func run() -> HIDPPProbeOutcome {
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: 0x046D] as CFDictionary)
-        IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        guard let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return .noDevice }
-        let candidates = set.filter {
-            let page = (IOHIDDeviceGetProperty($0, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
-            return page == 0xFF00
-        }
+        guard let set = withLogitechHIDDevices({ $0 }) else { return .noDevice }
+        let candidates = hidppControlInterfaces(set)
         guard !candidates.isEmpty else { return .noDevice }
 
         var sawUnsupported = false
@@ -285,7 +303,7 @@ private enum HIDPPProbe {
                 continue
             }
             sawDevice = true
-            let s = HIDPPSession(dev: dev)
+            let s = HIDPPSession(dev: dev, options: IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
             s.start()
             defer { s.close() }
 
@@ -461,16 +479,10 @@ enum HIDPPNameReader {
     ///  · `retryable` —— 是否还有「值得再试」的接收器（暂时读不到 / 错误帧 / 打不开）
     /// 明确不支持 0x0005 的接收器会被记进缓存，之后不再为它空转。
     static func readHardwareNames() -> (names: [UInt32: String], retryable: Bool) {
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: 0x046D] as CFDictionary)
-        IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        defer { IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone)) }
-        guard let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return ([:], false) }
+        guard let set = withLogitechHIDDevices({ $0 }) else { return ([:], false) }
 
         var results: [(locationID: UInt32, result: HIDPPNameReadResult)] = []
-        for dev in set {
-            let page = (IOHIDDeviceGetProperty(dev, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
-            guard page == 0xFF00 else { continue }
+        for dev in hidppControlInterfaces(set) {
             let locationID = (IOHIDDeviceGetProperty(dev, "LocationID" as CFString) as? NSNumber)?.uint32Value ?? 0
             guard locationID != 0 else { continue }
             // 设备打不开（被别的进程独占 / 临时 IOKit 错误）也是「暂时读不到」，
@@ -495,19 +507,15 @@ private enum HIDPPWrite {
     /// 在后台线程执行「写入 → 回显 → 读回」，返回纯函数判定结果。
     static func run(pid: UInt16, featureIndex: UInt8, sensor: Int, target: Int)
         -> (verdict: HIDPPDPIWriteVerdict, current: Int?) {
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: 0x046D] as CFDictionary)
-        IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        guard let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else {
+        guard let set = withLogitechHIDDevices({ $0 }) else {
             return (.setReportFailed, nil)
         }
-        for dev in set {
-            let page = (IOHIDDeviceGetProperty(dev, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
+        for dev in hidppControlInterfaces(set) {
             let devPID = UInt16(truncatingIfNeeded:
                 (IOHIDDeviceGetProperty(dev, kIOHIDProductIDKey as CFString) as? NSNumber)?.uint64Value ?? 0)
-            guard page == 0xFF00, devPID == pid,
+            guard devPID == pid,
                   IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeSeizeDevice)) == kIOReturnSuccess else { continue }
-            let s = HIDPPSession(dev: dev)
+            let s = HIDPPSession(dev: dev, options: IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
             s.start()
             defer { s.close() }
 
@@ -949,14 +957,8 @@ enum HIDPPOnboard {
     /// 找到「配对的鼠标」那条 HID++ 通道并执行一段操作。
     /// 全程非独占打开（与 App 自己的 DPI 长连接可以并存）。
     fileprivate static func withMouseSession<T>(_ body: (HIDPPSession, IOHIDDevice) -> T?) -> T? {
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: 0x046D] as CFDictionary)
-        IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        defer { IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone)) }
-        guard let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return nil }
-        for dev in set {
-            let page = (IOHIDDeviceGetProperty(dev, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
-            guard page == 0xFF00 else { continue }
+        guard let set = withLogitechHIDDevices({ $0 }) else { return nil }
+        for dev in hidppControlInterfaces(set) {
             guard IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else { continue }
             let session = HIDPPSession(dev: dev)
             session.start()
@@ -1006,7 +1008,6 @@ enum HIDPPOnboard {
             guard let info = session.requestOnce(feature, 0x00, [], timeout: 0.5),
                   info.count >= 14 else { return nil }
             let body = Array(info.dropFirst(4))
-            let memory = body[0]
             let count = Int(body[3])
             let buttons = Int(body[5])
             let sectorSize = (Int(body[7]) << 8) | Int(body[8])
@@ -1127,20 +1128,6 @@ enum HIDPPOnboard {
             guard let feature = featureIndex(of: featureID, session: session) else { return .unsupported }
             return writeSector(session: session, feature: feature, sector: sector, bytes: bytes)
         }
-    }
-
-    /// 写任意扇区原始字节（对外只给探针/测试用；界面走 writeMacro）。
-    static func writeRawSector(sector: Int, bytes: [UInt8]) -> WriteVerdict? {
-        withMouseSession { (session, _) -> WriteVerdict? in
-            guard let feature = featureIndex(of: featureID, session: session) else { return .unsupported }
-            return writeSector(session: session, feature: feature, sector: sector, bytes: bytes)
-        }
-    }
-
-    /// 读一个宏扇区并解析（空扇区返回空宏；CRC 不对返回 nil）。
-    static func readMacro(sector: Int) -> HIDPPOnboardMacro? {
-        guard let bytes = readProfileBytes(sector: sector) else { return nil }
-        return HIDPPOnboardMacro.decode(bytes)
     }
 
     /// 对外入口：读某个扇区的原始字节（界面编辑时先取原始内容再改）。
@@ -1320,7 +1307,7 @@ final class OnboardProfilesModel: ObservableObject {
 
     /// 改一个按键的动作（只改底稿，不写硬件）。
     func setAction(_ action: HIDPPOnboardAction, forButton index: Int) {
-        var current = drafts[selectedSector] ?? draft
+        let current = drafts[selectedSector] ?? draft
         guard var value = current else { return }
         if layer == .normal { value.setButton(index, action: action) }
         else { value.setGButton(index, action: action) }
