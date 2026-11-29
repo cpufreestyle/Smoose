@@ -2235,6 +2235,16 @@ H47WFAILS=""
 /bin/echo "$(cat "$ROOT/Sources/HIDPPProtocol.swift")" | /usr/bin/grep -q 'public static func fromText' || H47WFAILS="$H47WFAILS H47Wf"
 if [ -z "$H47WFAILS" ]; then ok "H47_W 板载宏接线（输入框 / 菜单 / 解析 / 写宏扇区）"; else bad "H47_W 板载宏没接上$H47WFAILS"; fi
 
+echo "== H48_W: 板载档位的复制/粘贴接线（2026-11-29 第四十九轮）=="
+H48WFAILS=""
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func copyAction' || H48WFAILS="$H48WFAILS H48Wa"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func pasteAction' || H48WFAILS="$H48WFAILS H48Wb"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '复制这个动作' || H48WFAILS="$H48WFAILS H48Wc"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '粘贴到这一个' || H48WFAILS="$H48WFAILS H48Wd"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'pasteMacroFromClipboard' || H48WFAILS="$H48WFAILS H48We"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'copyMacroToClipboard' || H48WFAILS="$H48WFAILS H48Wf"
+if [ -z "$H48WFAILS" ]; then ok "H48_W 复制/粘贴（动作复制 + 宏剪贴板互通）"; else bad "H48_W 复制/粘贴没接上$H48WFAILS"; fi
+
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
 # 背景（用户 2026-11-06 反馈「鼠标静置后再动起步发黏、慢慢恢复正常」）：
 # 接管加速度=0 依赖 HID 参数持续保持。鼠标省电挂起 / 重枚举后 macOS 把

@@ -1398,6 +1398,8 @@ struct PointerTab: View {
     /// 光标放大：写入结果与「打开系统设置」的失败都必须可见，不能静默。
     @State private var zoomResult: CursorZoomApplyResult?
     @State private var zoomLaunchFailure: String?
+    /// 板载档位编辑器用独立窗口（sheet）承载，入口按钮在本页顶部。
+    @ObservedObject private var onboard = OnboardProfilesModel.shared
     /// 「进入设置页时读回的系统真实偏好值」，与 prefs 里的缓存分开显示，
     /// 避免「开关显示关、实物还在放大」的假绿。同步结果改由 zoomSync 发布。
     @State private var zoomSystemEnabled: Bool?
@@ -1468,6 +1470,12 @@ struct PointerTab: View {
                 Image(systemName: "cursorarrow")
                     .foregroundStyle(.tint)
                 Text("绕过系统设置，直接改写 IOHIDSystem 的 HID 参数").font(.system(size: 12, weight: .medium))
+                Spacer()
+                // 板载档位入口放在**标题栏**：窄窗口是单列堆叠布局，
+                // 放在页内任何分区都会被挤出第一屏（2026-11-29 用户反馈「没看到」）。
+                Button("板载档位编辑…") { onboard.showEditor = true }
+                    .font(.system(size: 11))
+                    .controlSize(.small)
             }
             Text("这部分等价于 LinearMouse 的看家功能：关掉 macOS 那条让人抓狂的指针加速曲线，让指针移动变成严格线性 —— 肌肉记忆和 Windows / Linux 上一致。")
                 .font(.system(size: 11))
@@ -1613,9 +1621,6 @@ struct PointerTab: View {
                 Section("罗技专属（Logitech HID++ 硬件直控）") {
                     LogitechSectionView()
                 }
-                Section("板载档位（鼠标自带配置）") {
-                    OnboardProfilesView()
-                }
             }
 
             HStack {
@@ -1635,7 +1640,35 @@ struct PointerTab: View {
         .onAppear { syncZoomFromSystem() }
         // 自动 / 手动同步结束后都重新读回系统偏好，避免显示停留在拨动前的值。
         .onChange(of: zoomSync.lastResult) { _, _ in syncZoomFromSystem() }
+        // 板载档位编辑器用独立窗口承载（窄窗口下页内根本放不下 11 行按键 + 宏输入）。
+        .sheet(isPresented: $onboard.showEditor) {
+            OnboardProfilesView()
+                .frame(width: 560, height: 600)
+                .padding(12)
+        }
     }
+}
+
+/// 板载档位编辑器：宏内容与系统剪贴板互通（视图层的事，不进模型）。
+private func pasteMacroFromClipboard() {
+    if let text = NSPasteboard.general.string(forType: .string) {
+        OnboardProfilesModel.shared.macroText = text
+        OnboardProfilesModel.shared.macroNote = "已从剪贴板粘贴"
+    } else {
+        OnboardProfilesModel.shared.macroNote = "剪贴板里没有文本"
+    }
+}
+
+private func copyMacroToClipboard() {
+    let model = OnboardProfilesModel.shared
+    let text = model.macroText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else {
+        model.macroNote = "宏输入框是空的，没什么可复制"
+        return
+    }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    model.macroNote = "已复制到剪贴板"
 }
 
 struct LogitechSectionView: View {
@@ -2088,6 +2121,13 @@ struct OnboardProfilesView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 10))
                         .frame(maxWidth: 160)
+                    // 与系统剪贴板互通：不用切出去复制
+                    Button("粘贴") { pasteMacroFromClipboard() }
+                        .font(.system(size: 9))
+                        .controlSize(.small)
+                    Button("复制") { copyMacroToClipboard() }
+                        .font(.system(size: 9))
+                        .controlSize(.small)
                     if !model.macroNote.isEmpty {
                         Text(model.macroNote)
                             .font(.system(size: 9))
@@ -2126,6 +2166,10 @@ struct OnboardProfilesView: View {
                                 }
                                 Divider()
                                 Button("无动作") { model.setAction(.disabled, forButton: index) }
+                                Divider()
+                                Button("复制这个动作") { model.copyAction(fromButton: index) }
+                                Button("粘贴到这一个") { model.pasteAction(toButton: index) }
+                                    .disabled(model.copiedAction == nil)
                                 if !model.macroText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     Divider()
                                     Button("使用上面输入的宏") {

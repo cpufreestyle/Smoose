@@ -1231,12 +1231,39 @@ final class OnboardProfilesModel: ObservableObject {
                               : (profile.gbuttons.indices.contains(index) ? profile.gbuttons[index] : nil)
     }
 
+    /// 板载档位编辑器窗口是否打开（入口按钮与编辑器共用这一份状态）。
+    @Published var showEditor = false
+    /// 复制的按键动作（「复制这个动作 → 粘贴到另一个按键」，2026-11-29 第四十九轮）。
+    @Published private(set) var copiedAction: HIDPPOnboardAction?
+    @Published private(set) var copyNote: String = ""
+
+    /// 复制某个按键当前的动作。
+    func copyAction(fromButton index: Int) {
+        guard let action = action(forButton: index) else {
+            copyNote = "这个按键还没有动作"
+            return
+        }
+        copiedAction = action
+        copyNote = "已复制：\(action.label)"
+    }
+
+    /// 把复制的动作贴到某个按键（只改底稿，不写硬件）。
+    func pasteAction(toButton index: Int) {
+        guard let copied = copiedAction else {
+            copyNote = "还没复制过动作"
+            return
+        }
+        setAction(copied, forButton: index)
+        copyNote = "已粘贴：\(copied.label)"
+    }
+
     /// 用户输入的宏内容（例如 "135790"）。
     @Published var macroText: String = ""
     /// 待写入的宏（写盘用）：扇区号 + 宏内容。
     private var pendingMacro: (sector: Int, macro: HIDPPOnboardMacro)?
     /// 上一次解析宏的结果（用于界面提示认不出的字符）。
-    @Published private(set) var macroNote: String = ""
+    /// setter 公开：视图层的剪贴板按钮也要写它。
+    @Published var macroNote: String = ""
 
     /// 把「宏输入框」里的内容变成宏，并挂到某个按键上（只改底稿，不写硬件）。
     /// - Returns: 是否成功（认不出的字符会写进 macroNote）。
