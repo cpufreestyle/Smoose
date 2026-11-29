@@ -116,13 +116,13 @@ Apple Development 证书（默认路径）→ ③ ad-hoc 并打印警告。
 只上传 `dist/` 里现成的 zip、校验线上 digest 与本地 sha 一致、再回填版本源 JSON。
 ⚠️ 发布后不要再跑不带 `--github` 的 `release.sh`：它会重写已发布的 zip 并清空 manifest 的 url。
 
-源码 19 个 Swift 编译单元 + 1 个 C（`TouchEvents.c`）+ 3 个 IOHID 头文件：`main.swift`（纯 AppKit 入口）、
+源码 18 个 Swift 编译单元 + 1 个 C（`TouchEvents.c`）+ 3 个 IOHID 头文件：`main.swift`（纯 AppKit 入口）、
 `App.swift`（AppDelegate / 状态栏 / 窗口自愈）、`Views.swift`（界面）、`Model.swift`（配置模型）、
 `ScrollAxis.swift` / `ScrollPhases.swift`（插值与相位，纯逻辑）、
 `ScrollEngine.swift`（事件拦截 + 帧驱动 + 指针速度）、`DeviceAttribution.swift`（设备归属：IOHID 影子监听 + 能力分类 + 三层判定）、`PointerController.swift`（HID 指针加速度）、
 `Actions.swift`（按键动作）、`CursorZoom.swift`（光标放大）、`SettingsLauncher.swift`（系统设置跳转）、
 `Updater.swift` + `UpdateModel.swift`（自动更新）、`HelpText.swift`（悬停解释）、
-`GamePerf.swift`（刷新率 / 设备列表）、`HIDPPProtocol.swift`（HID++ 0x2201 协议纯函数，平台无关）、
+`GamePerf.swift`（刷新率 / 设备列表 / 真实硬件名）、`HIDPPProtocol.swift`（HID++ 0x2201 + 0x0005 协议纯函数，平台无关）、
 `LogitechHIDPP.swift`（罗技 HID++ IOKit 传输与 DPI 同步）、
 `TouchEvents.c`（原生轻扫手势投递）+ `IOHIDEvent*.h`（私有头）。
 

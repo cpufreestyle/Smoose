@@ -1701,3 +1701,21 @@ README / SPEC 里的 `PASS=104`；README 编译单元清单补 `DeviceAttributio
 
 **边界**：只有罗技 HID++ 接收器有这条路。其它厂商的接收器若不支持或名字本身为空，继续显示系统 `Product` 名，
 这是刻意保留的回退，不是漏做。
+
+## 52. 交接文档与实测对齐（2026-11-29）
+
+本轮**不改源码**，只把文档刷新到与实况一致，并重新取证：
+
+- `/Applications/Smoose.app` = 1.5.0 / build 14，Mach-O sha256
+  `cabee018f22fe0e209fd17b67dcdee4ebaf150ab66e262b9c49059c3850db977`，
+  `codesign --verify --deep --strict` 通过，`TeamIdentifier=6U2DQJ6Z2N`，pid 2732，
+  系统级 TCC `kTCCServiceAccessibility|app.smoose.macos|2`。
+- 全量 `SMOOSE_SWIFT_EXTRA=-disable-sandbox ./run_tests.sh` → **PASS=111 FAIL=0**。
+- 源码：`Sources/` 18 个 Swift（8576 行）+ `TouchEvents.c` + 3 个 IOHID 头；GitHub `main` = `285de3e`。
+- 线上 `GET /releases/latest` = v1.5.0，asset `Smoose-1.5.0.zip` 1,192,543 字节 /
+  `sha256:0368ccbe5ddc4f1ac8ff8cafffc8e2fa66f38dbb346d5628bf52a7e37f49e20e`。
+  本地 `dist/Smoose-1.5.0.zip` 被外部进程重打成 `425fcae8…`，发版状态只认线上 digest。
+
+**接收器恢复实况**：上一轮记录的 `10 01 8F 00 08 08 00`（Resource Error）已随物理拔插恢复，
+`GET_FEATURE(0x2201)` 重新返回 `featureIndex=7`。但**恢复后正在运行的 App 不会自动重探**，
+实测需重启 Smoose 或点「刷新」，之后游戏页才显示 `G502 X LIGHTSPEE`。该限制已写入 HANDOFF §7。
