@@ -2081,6 +2081,25 @@ struct OnboardProfilesView: View {
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                // 宏输入：填一串键（例如 135790），再在某个按键的「改为」菜单里选「使用上面输入的宏」
+                HStack(spacing: 6) {
+                    Text("宏：").font(.system(size: 10)).foregroundStyle(.secondary)
+                    TextField("例如 135790", text: $model.macroText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 10))
+                        .frame(maxWidth: 160)
+                    if !model.macroNote.isEmpty {
+                        Text(model.macroNote)
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Text("宏支持连续字符（135790）、空格分隔、^a 表示 Ctrl+A、,100 表示等待 100 毫秒；"
+                     + "点某个按键的「改为 → 使用上面输入的宏」把它挂上去，再点「写入到鼠标」。")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
                 // 按键表：每行一个槽位，下拉选动作
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(0..<min(model.overview?.profiles.first?.buttons.count ?? 0, 11), id: \.self) { index in
@@ -2107,6 +2126,12 @@ struct OnboardProfilesView: View {
                                 }
                                 Divider()
                                 Button("无动作") { model.setAction(.disabled, forButton: index) }
+                                if !model.macroText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Divider()
+                                    Button("使用上面输入的宏") {
+                                        model.assignMacro(toButton: index)
+                                    }
+                                }
                             }
                             .font(.system(size: 10))
                             .controlSize(.small)

@@ -1871,8 +1871,11 @@ require(HIDPPOnboardAction.disabled.bytes == [0xFF, 0xFF, 0xFF, 0xFF],
         "H46o 无动作必须编码回全 FF")
 require(HIDPPOnboardAction.deviceFunction(0x07).bytes == [0x90, 0x07, 0x00, 0x00],
         "H46p 设备功能编码必须是本机实测的 90 07 00 00")
-require(HIDPPOnboardAction.parse([0x12, 0x34, 0x56, 0x78]) == .raw([0x12, 0x34, 0x56, 0x78]),
+require(HIDPPOnboardAction.parse([0x23, 0x34, 0x56, 0x78]) == .raw([0x23, 0x34, 0x56, 0x78]),
         "H46q 读不懂的动作必须原样保留，不能擅自改写")
+// 行为位 0x1 = 「停止宏」，必须与「执行宏」区分：回写时不能把用户的停止宏改成执行宏。
+require(HIDPPOnboardAction.parse([0x10, 0x06, 0x00, 0x00]) == .macro(behavior: 1, sector: 6, address: 0),
+        "H46q2 停止宏（行为位 1）必须解析出来并保留行为位")
 require(HIDPPOnboardCatalog.mouseButtonLabel(0x04) == "鼠标中键",
         "H46r 动作目录必须有中键")
 require(HIDPPOnboardCatalog.functionLabel(0x07) == "按住切 DPI（Shift+DPI）",
@@ -1893,6 +1896,64 @@ h46Restore.setButton(2, action: .mouseButton(0x04))
 h46Restore.refreshChecksum()
 require(h46Restore.raw == h46Profile.raw,
         "H46x 改回去必须逐字节回到原样（含 CRC）")
+
+
+// ---- H47 板载宏（macro）：文本 → 动作 → 扇区编码（2026-11-29 第四十八轮）----
+// 真机事实（本轮探针实测）：宏区 = 扇区 6..15；出厂是 255×FF（**只能读**，写回去会被设备拒绝）；
+// 写回去必须用「253×FF + 正确 CRC」。宏项是 3 字节：0x43 按下 / 0x44 松开 / 0x40 等待。
+let h47 = HIDPPOnboardMacro.fromText("135790")
+require(h47.macro.items.count == 12,
+        "H47a 每个字符要拆成「按下 + 松开」两项")
+require(h47.skipped.isEmpty,
+        "H47b 数字不该有认不出的字符")
+let h47Codes = h47.macro.items.compactMap { item -> UInt8? in
+    if case .keyDown(_, let k) = item { return k }
+    return nil
+}
+require(h47Codes == [0x1E, 0x20, 0x22, 0x24, 0x26, 0x27],
+        "H47c 数字键码必须是 HID 键码（1=0x1E … 9=0x26，0=0x27），不能整体错一位")
+require(h47Codes.contains(0x1F) == false,
+        "H47d 「1」绝不能被编码成「2」的键码 0x1F")
+let h47Encoded = h47.macro.encoded()
+require(h47Encoded.count == 255,
+        "H47e 宏扇区必须是 255 字节")
+require(Array(h47Encoded.prefix(6)) == [0x43, 0x00, 0x1E, 0x44, 0x00, 0x1E],
+        "H47f 宏项编码：43 <mod> <key> 是按下、44 <mod> <key> 是松开")
+require(HIDPPOnboardMacro.decode(h47Encoded)?.items == h47.macro.items,
+        "H47g 宏扇区编码 → 解析必须原样回来")
+let h47Body = Array(h47Encoded.prefix(253))
+let h47CRC = (UInt16(h47Encoded[253]) << 8) | UInt16(h47Encoded[254])
+require(h47CRC == HIDPPOnboardCRC.crc16(h47Body),
+        "H47h 宏扇区末尾两字节必须是内容的 CRC")
+let h47Empty = HIDPPOnboardMacro(items: []).encoded()
+require(h47Empty.count == 255,
+        "H47i 空宏也必须是 255 字节")
+require(h47Empty[253] != 0xFF || h47Empty[254] != 0xFF,
+        "H47j 空宏**不能**写成 255×FF —— 真机实测设备会拒绝写入，必须带正确 CRC")
+require(HIDPPOnboardCRC.crc16(Array(h47Empty.prefix(253)))
+        == (UInt16(h47Empty[253]) << 8) | UInt16(h47Empty[254]),
+        "H47k 空宏的 CRC 必须正确")
+require(HIDPPOnboardMacro.decode(h47Empty)?.items.isEmpty == true,
+        "H47l 空宏解析出来必须是 0 个动作")
+let h47Wait = HIDPPOnboardMacro.fromText(",100")
+require(h47Wait.macro.items == [.wait(ms: 100)],
+        "H47m 「,100」要解析成等待 100 毫秒")
+require(HIDPPOnboardMacroItem.wait(ms: 100).bytes == [0x40, 0x00, 0x64],
+        "H47n 等待项编码：40 <毫秒高> <毫秒低>")
+let h47Ctrl = HIDPPOnboardMacro.fromText("^a")
+require(h47Ctrl.macro.items == [.keyDown(modifiers: 0x01, key: 0x04),
+                                .keyUp(modifiers: 0x01, key: 0x04)],
+        "H47o 「^a」要带 Ctrl 修饰键")
+require(h47Ctrl.skipped.isEmpty,
+        "H47p 修饰键写法不该被当成认不出的字符")
+require(HIDPPOnboardAction.parse([0x00, 0x06, 0x00, 0x00]) == .macro(behavior: 0, sector: 6, address: 0),
+        "H47q 按键指向宏的 4 字节必须解析对")
+require(HIDPPOnboardAction.executeMacro(sector: 6, address: 0).bytes == [0x00, 0x06, 0x00, 0x00],
+        "H47r 按键指向宏的 4 字节必须编码回去")
+require(HIDPPOnboardAction.executeMacro(sector: 7, address: 0x0102).bytes == [0x00, 0x07, 0x01, 0x02],
+        "H47s 宏引用要带扇区号与扇区内偏移")
+require(HIDPPOnboardAction.macro(behavior: 1, sector: 6, address: 0).bytes == [0x10, 0x06, 0x00, 0x00],
+        "H47t 停止宏的行为位必须原样编码回去（不能变成执行宏）")
 
 if failures == 0 { print("H-OK") } else { exit(1) }
 HSWIFT
@@ -2163,6 +2224,16 @@ elif H44COMPILE "$WORK/h46mut" "$WORK/h46m1" 2>"$WORK/h46m1.log"; then
 else
   bad "H46_MUT 编译失败$(tail -3 "$WORK/h46m1.log")"
 fi
+
+echo "== H47_W: 板载宏接线（2026-11-29 第四十八轮）=="
+H47WFAILS=""
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '例如 135790' || H47WFAILS="$H47WFAILS H47Wa"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '使用上面输入的宏' || H47WFAILS="$H47WFAILS H47Wb"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func assignMacro' || H47WFAILS="$H47WFAILS H47Wc"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func writeMacro' || H47WFAILS="$H47WFAILS H47Wd"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'writeMacro(sector: macro.sector' || H47WFAILS="$H47WFAILS H47We"
+/bin/echo "$(cat "$ROOT/Sources/HIDPPProtocol.swift")" | /usr/bin/grep -q 'public static func fromText' || H47WFAILS="$H47WFAILS H47Wf"
+if [ -z "$H47WFAILS" ]; then ok "H47_W 板载宏接线（输入框 / 菜单 / 解析 / 写宏扇区）"; else bad "H47_W 板载宏没接上$H47WFAILS"; fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
 # 背景（用户 2026-11-06 反馈「鼠标静置后再动起步发黏、慢慢恢复正常」）：

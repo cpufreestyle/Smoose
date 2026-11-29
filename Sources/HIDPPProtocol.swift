@@ -295,6 +295,10 @@ public enum HIDPPOnboardAction: Equatable {
     case consumerKey(UInt16)
     /// 设备自身的特殊功能（`90 <功能码> 00 00`）
     case deviceFunction(UInt8)
+    /// 板载宏引用（`[behavior<<4 | 扇区高4位, 扇区低8位, 地址高, 地址低]`）。
+    /// behavior：0 = 执行宏、1 = 停止宏 —— **必须原样保留**，否则回写会把用户的
+    /// 「停止宏」按钮悄悄改成「执行宏」。
+    case macro(behavior: UInt8, sector: UInt16, address: UInt16)
     /// 读不懂的原始 4 字节 —— 原样保留，绝不擅自改写
     case raw([UInt8])
 
@@ -314,6 +318,11 @@ public enum HIDPPOnboardAction: Equatable {
             }
         case 0x9:
             return .deviceFunction(b[1])
+        case 0x0, 0x1:
+            // behavior 0/1 = 宏：扇区号 + 地址（behavior 原样带出去）
+            let sector = (UInt16(b[0] & 0x0F) << 8) | UInt16(b[1])
+            let address = (UInt16(b[2]) << 8) | UInt16(b[3])
+            return .macro(behavior: b[0] >> 4, sector: sector, address: address)
         default:
             return .raw(b)
         }
@@ -330,6 +339,9 @@ public enum HIDPPOnboardAction: Equatable {
         case .modifierKey(let m, let k): return [0x80, 0x02, m, k]
         case .consumerKey(let v): return [0x80, 0x03, UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
         case .deviceFunction(let c): return [0x90, c, 0x00, 0x00]
+        case .macro(let behavior, let sector, let address):
+            return [UInt8((behavior & 0x0F) << 4) | UInt8((sector >> 8) & 0x0F), UInt8(sector & 0xFF),
+                    UInt8((address >> 8) & 0xFF), UInt8(address & 0xFF)]
         case .raw(let b): return Array(b.prefix(4))
         }
     }
@@ -343,6 +355,9 @@ public enum HIDPPOnboardAction: Equatable {
             return "键盘 " + HIDPPOnboardCatalog.modifierLabel(m) + HIDPPOnboardCatalog.keyLabel(k)
         case .consumerKey(let v): return "媒体键 " + HIDPPOnboardCatalog.consumerLabel(v)
         case .deviceFunction(let c): return HIDPPOnboardCatalog.functionLabel(c)
+        case .macro(let behavior, let sector, let address):
+            let verb = behavior == 1 ? "停止宏" : "执行宏"
+            return "\(verb)（扇区 \(sector) 起，偏移 \(address)）"
         case .raw(let b):
             return "自定义（" + b.map { String(format: "%02x", $0) }.joined(separator: " ") + "）"
         }
@@ -351,7 +366,7 @@ public enum HIDPPOnboardAction: Equatable {
     /// 是否是「设备出厂就有的那个动作」之外的改写（写回前用于提示）。
     public var isKnown: Bool {
         switch self {
-        case .disabled, .mouseButton, .deviceFunction: return true
+        case .disabled, .mouseButton, .deviceFunction, .macro: return true
         case .modifierKey, .consumerKey: return true
         case .raw: return false
         }
@@ -432,6 +447,13 @@ public enum HIDPPOnboardCatalog {
         case 0x00B5: return "下一曲"; case 0x00B6: return "上一曲"
         case 0x00B3: return "停止"; default: return "0x" + String(code, radix: 16)
         }
+    }
+}
+
+extension HIDPPOnboardAction {
+    /// 执行某个宏（界面新建宏引用时用；停止宏的行为位保留在解析侧）。
+    public static func executeMacro(sector: UInt16, address: UInt16) -> HIDPPOnboardAction {
+        .macro(behavior: 0, sector: sector, address: address)
     }
 }
 
@@ -540,5 +562,187 @@ public enum HIDPPOnboardCRC {
             }
         }
         return crc
+    }
+}
+
+// MARK: - 板载宏（Onboard macro）
+//
+// 2026-11-29 真机取证（G502 X）：宏区 = 扇区 6..15，全部是空的（全 FF）；
+// 出厂 ROM 的 5 个档位里也**没有任何宏动作按钮** —— 即这台机器上没有现成宏样本可抄。
+// 所以下面这套编码来自公开的板载配置协议（与 Solaar 的 Button 解析、
+// 以及公开的逆向结果一致），**必须靠真机写入验证**才能算数：
+//   · 宏扇区内容：一串 3 字节项 + 0xFF 结束，末尾 2 字节是 CRC-16/CCITT；
+//     项类型 0x43 = 按下（<修饰键> <键码>）、0x44 = 松开、0x40 = 等待（<毫秒 高> <毫秒 低>）；
+//   · 按键指向宏：4 字节 [0x00 | 扇区高4位, 扇区低8位, 地址高, 地址低]
+//     （behavior 0 = 执行宏、0x1 = 停止宏）。
+
+/// 宏里的一个动作项。
+public enum HIDPPOnboardMacroItem: Equatable {
+    /// 按下某个键（修饰键掩码 + HID 键码）
+    case keyDown(modifiers: UInt8, key: UInt8)
+    /// 松开某个键
+    case keyUp(modifiers: UInt8, key: UInt8)
+    /// 等待若干毫秒
+    case wait(ms: UInt16)
+
+    /// 3 字节编码。
+    public var bytes: [UInt8] {
+        switch self {
+        case .keyDown(let m, let k): return [0x43, m, k]
+        case .keyUp(let m, let k): return [0x44, m, k]
+        case .wait(let ms): return [0x40, UInt8((ms >> 8) & 0xFF), UInt8(ms & 0xFF)]
+        }
+    }
+
+    /// 解析 3 字节项；不认识的类型返回 nil。
+    public static func parse(_ bytes: [UInt8]) -> HIDPPOnboardMacroItem? {
+        guard bytes.count >= 3 else { return nil }
+        switch bytes[0] {
+        case 0x43: return .keyDown(modifiers: bytes[1], key: bytes[2])
+        case 0x44: return .keyUp(modifiers: bytes[1], key: bytes[2])
+        case 0x40: return .wait(ms: (UInt16(bytes[1]) << 8) | UInt16(bytes[2]))
+        default: return nil
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .keyDown(let m, let k):
+            return "按下 " + HIDPPOnboardCatalog.modifierLabel(m) + HIDPPOnboardCatalog.keyLabel(k)
+        case .keyUp(let m, let k):
+            return "松开 " + HIDPPOnboardCatalog.modifierLabel(m) + HIDPPOnboardCatalog.keyLabel(k)
+        case .wait(let ms):
+            return "等待 \(ms) 毫秒"
+        }
+    }
+}
+
+/// 一个板载宏（一串动作项）。
+public struct HIDPPOnboardMacro: Equatable {
+    /// 宏扇区可用字节数（255 - 2 字节 CRC）。
+    public static let bodySize = 253
+    public static let sectorSize = 255
+
+    public var items: [HIDPPOnboardMacroItem]
+
+    public init(items: [HIDPPOnboardMacroItem]) {
+        self.items = items
+    }
+
+    /// 编码成完整扇区（253 字节内容 + 0xFF 填充 + 2 字节 CRC）。
+    ///
+    /// ⚠️ **空宏也必须带 CRC**（253×FF + CRC），不能写成 255 个 0xFF。
+    /// 真机实测（2026-11-29）：设备里没用的宏扇区出厂是 255×FF（**只能读**），
+    /// 但把这个 255×FF 原样写回去会被设备**拒绝**（「设备没有接受写入」）；
+    /// 改成「253×FF + 正确 CRC」就写得进去、读回一致、解析成 0 个动作（语义上的空宏）。
+    public func encoded() -> [UInt8] {
+        var body: [UInt8] = []
+        for item in items {
+            let b = item.bytes
+            if body.count + b.count > Self.bodySize { break }
+            body += b
+        }
+        while body.count < Self.bodySize { body.append(0xFF) }
+        let crc = HIDPPOnboardCRC.crc16(body)
+        return body + [UInt8((crc >> 8) & 0xFF), UInt8(crc & 0xFF)]
+    }
+
+    /// 从扇区解析（遇到 0xFF 结束；CRC 不对返回 nil）。
+    public static func decode(_ sector: [UInt8]) -> HIDPPOnboardMacro? {
+        guard sector.count >= Self.sectorSize else { return nil }
+        let body = Array(sector.prefix(Self.bodySize))
+        // 全 FF = 空宏（设备上未使用的宏扇区就是这个样）
+        if body.allSatisfy({ $0 == 0xFF }) { return HIDPPOnboardMacro(items: []) }
+        let stored = (UInt16(sector[Self.bodySize]) << 8) | UInt16(sector[Self.bodySize + 1])
+        guard stored == HIDPPOnboardCRC.crc16(body) else { return nil }
+        var items: [HIDPPOnboardMacroItem] = []
+        var i = 0
+        while i + 3 <= body.count {
+            if body[i] == 0xFF { break }
+            guard let item = HIDPPOnboardMacroItem.parse(Array(body[i..<i + 3])) else { break }
+            items.append(item)
+            i += 3
+        }
+        return HIDPPOnboardMacro(items: items)
+    }
+
+    /// 把用户输入的字符串变成宏项序列。
+    ///
+    /// 支持：`135790`（连续字符）、`1 3 5`（空格分隔）、`^a`（Ctrl+A，按住修饰键）、
+    /// `,100`（等待 100 毫秒）。认不出的字符**跳过**并在返回里如实说明。
+    public static func fromText(_ text: String) -> (macro: HIDPPOnboardMacro, skipped: [Character]) {
+        var items: [HIDPPOnboardMacroItem] = []
+        var skipped: [Character] = []
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == " " || ch == "\t" || ch == "\n" { i += 1; continue }
+            if ch == "," {
+                // 等待：,100
+                var digits = ""
+                var j = i + 1
+                while j < chars.count, chars[j].isNumber {
+                    digits.append(chars[j]); j += 1
+                }
+                if let ms = UInt16(digits) {
+                    items.append(.wait(ms: ms))
+                    i = j
+                    continue
+                }
+                skipped.append(ch)
+                i += 1
+                continue
+            }
+            var modifiers: UInt8 = 0
+            var body = ch
+            if ch == "^" {
+                // ^ 后面的字符带 Ctrl
+                modifiers = 0x01
+                i += 1
+                guard i < chars.count else { break }
+                body = chars[i]
+            }
+            guard let code = keyCode(for: body) else {
+                skipped.append(ch)
+                i += 1
+                continue
+            }
+            items.append(.keyDown(modifiers: modifiers, key: code))
+            items.append(.keyUp(modifiers: modifiers, key: code))
+            i += 1
+        }
+        return (HIDPPOnboardMacro(items: items), skipped)
+    }
+
+    /// 字符 → HID 键码（US 布局）。
+    public static func keyCode(for ch: Character) -> UInt8? {
+        switch ch {
+        case "a"..."z":
+            return UInt8(ch.asciiValue! - 97 + 0x04)
+        case "A"..."Z":
+            return UInt8(ch.asciiValue! - 65 + 0x04)
+        case "0":
+            return 0x27
+        case "1"..."9":
+            // HID 键码：'1' = 0x1E … '9' = 0x26，'0' = 0x27
+            return UInt8(ch.asciiValue! - 49 + 0x1E)
+        case " ":
+            return 0x2C
+        case "-": return 0x2D
+        case "=": return 0x2E
+        case "[": return 0x2F
+        case "]": return 0x30
+        case "\\": return 0x31
+        case ";": return 0x33
+        case "'": return 0x34
+        case ",": return 0x36
+        case ".": return 0x37
+        case "/": return 0x38
+        case "`": return 0x35
+        case "\t": return 0x2B
+        case "\n": return 0x28
+        default: return nil
+        }
     }
 }

@@ -1119,6 +1119,30 @@ enum HIDPPOnboard {
         }
     }
 
+    /// 写一个**宏扇区**（6..15）并读回校验。
+    /// 宏扇区与档位扇区用同一套三步写，只是内容格式不同（宏是 3 字节项序列）。
+    static func writeMacro(sector: Int, macro: HIDPPOnboardMacro) -> WriteVerdict? {
+        let bytes = macro.encoded()
+        return withMouseSession { (session, _) -> WriteVerdict? in
+            guard let feature = featureIndex(of: featureID, session: session) else { return .unsupported }
+            return writeSector(session: session, feature: feature, sector: sector, bytes: bytes)
+        }
+    }
+
+    /// 写任意扇区原始字节（对外只给探针/测试用；界面走 writeMacro）。
+    static func writeRawSector(sector: Int, bytes: [UInt8]) -> WriteVerdict? {
+        withMouseSession { (session, _) -> WriteVerdict? in
+            guard let feature = featureIndex(of: featureID, session: session) else { return .unsupported }
+            return writeSector(session: session, feature: feature, sector: sector, bytes: bytes)
+        }
+    }
+
+    /// 读一个宏扇区并解析（空扇区返回空宏；CRC 不对返回 nil）。
+    static func readMacro(sector: Int) -> HIDPPOnboardMacro? {
+        guard let bytes = readProfileBytes(sector: sector) else { return nil }
+        return HIDPPOnboardMacro.decode(bytes)
+    }
+
     /// 对外入口：读某个扇区的原始字节（界面编辑时先取原始内容再改）。
     static func readProfileBytes(sector: Int) -> [UInt8]? {
         withMouseSession { session, _ in
@@ -1207,6 +1231,60 @@ final class OnboardProfilesModel: ObservableObject {
                               : (profile.gbuttons.indices.contains(index) ? profile.gbuttons[index] : nil)
     }
 
+    /// 用户输入的宏内容（例如 "135790"）。
+    @Published var macroText: String = ""
+    /// 待写入的宏（写盘用）：扇区号 + 宏内容。
+    private var pendingMacro: (sector: Int, macro: HIDPPOnboardMacro)?
+    /// 上一次解析宏的结果（用于界面提示认不出的字符）。
+    @Published private(set) var macroNote: String = ""
+
+    /// 把「宏输入框」里的内容变成宏，并挂到某个按键上（只改底稿，不写硬件）。
+    /// - Returns: 是否成功（认不出的字符会写进 macroNote）。
+    @discardableResult
+    func assignMacro(toButton index: Int) -> Bool {
+        let text = macroText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            macroNote = "先在上面填要按的键，例如 135790"
+            return false
+        }
+        let parsed = HIDPPOnboardMacro.fromText(text)
+        guard !parsed.macro.items.isEmpty else {
+            macroNote = "没认出可用的按键"
+            return false
+        }
+        var note = "宏：\(parsed.macro.items.count) 个动作"
+        if !parsed.skipped.isEmpty {
+            note += "（跳过认不出的字符：\(String(parsed.skipped))）"
+        }
+        macroNote = note
+        guard let sector = freeMacroSector() else {
+            macroNote = "宏区（扇区 6–15）已被现有宏占满，没有空位了"
+            return false
+        }
+        pendingMacro = (sector: sector, macro: parsed.macro)
+        setAction(.executeMacro(sector: UInt16(sector), address: 0), forButton: index)
+        macroNote += " → 已挂到扇区 \(sector)"
+        return true
+    }
+
+    /// 找一个没被现有按键占用的宏扇区（6..15）。
+    private func freeMacroSector() -> Int? {
+        var used = Set<Int>()
+        let profiles = overview?.profiles ?? []
+        for profile in profiles {
+            for action in profile.buttons + profile.gbuttons {
+                if case .macro(_, let sector, _) = action { used.insert(Int(sector)) }
+            }
+        }
+        if let draft {
+            for action in draft.buttons + draft.gbuttons {
+                if case .macro(_, let sector, _) = action { used.insert(Int(sector)) }
+            }
+        }
+        for sector in 6...15 where !used.contains(sector) { return sector }
+        return nil
+    }
+
     /// 改一个按键的动作（只改底稿，不写硬件）。
     func setAction(_ action: HIDPPOnboardAction, forButton index: Int) {
         var current = drafts[selectedSector] ?? draft
@@ -1244,6 +1322,7 @@ final class OnboardProfilesModel: ObservableObject {
                     let count = self.overview?.buttonCount ?? 11
                     self.drafts[sector] = HIDPPOnboardProfile(raw: readBack, buttonCount: count)
                     self.draft = self.drafts[sector]
+                    self.pendingMacro = nil
                 }
             }
         }
@@ -1265,8 +1344,20 @@ final class OnboardProfilesModel: ObservableObject {
         let sector = selectedSector
         busy = true
         statusText = "正在写入档位 \(sector)…"
+        let macro = pendingMacro
         DispatchQueue.global(qos: .userInitiated).async {
             self.backup(sector: sector, bytes: value.raw)
+            // 宏扇区要先写好（它是独立的扇区），再写引用它的档位扇区。
+            if let macro {
+                let macroVerdict = HIDPPOnboard.writeMacro(sector: macro.sector, macro: macro.macro) ?? .writeFailed
+                if !macroVerdict.ok {
+                    DispatchQueue.main.async {
+                        self.busy = false
+                        self.statusText = "写宏失败：\(macroVerdict.reason)"
+                    }
+                    return
+                }
+            }
             value.refreshChecksum()
             let verdict = HIDPPOnboard.writeProfile(sector: sector, profile: value) ?? .writeFailed
             let readBack = HIDPPOnboard.readProfileBytes(sector: sector)
