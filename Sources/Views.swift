@@ -2140,6 +2140,19 @@ struct OnboardProfilesView: View {
                     .font(.system(size: 9))
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
+                // 复制/粘贴的可见反馈：不然点了「复制」用户不知道复制了什么。
+                HStack(spacing: 6) {
+                    Text("复制/粘贴：").font(.system(size: 10)).foregroundStyle(.secondary)
+                    Text(model.copiedAction.map { "剪贴板里是「\($0.label)」" } ?? "还没复制任何动作")
+                        .font(.system(size: 10))
+                        .foregroundStyle(model.copiedAction == nil ? .tertiary : .secondary)
+                    if !model.copyNote.isEmpty {
+                        Text(model.copyNote)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
                 // 按键表：每行一个槽位，下拉选动作
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(0..<min(model.overview?.profiles.first?.buttons.count ?? 0, 11), id: \.self) { index in
@@ -2152,24 +2165,55 @@ struct OnboardProfilesView: View {
                                 .foregroundStyle(.secondary)
                                 .frame(width: 150, alignment: .leading)
                             Spacer()
-                            Menu("改为") {
+                            // 复制 / 粘贴：每行两个小按钮，一键可达。
+                            // 以前它们塞在「改为」菜单最底下，那个菜单有 30 多项，
+                            // 要一路滚到底才够得着（2026-11-30 用户反馈）。
+                            Button {
+                                model.copyAction(fromButton: index)
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .help("复制这个按键当前的动作")
+                            .font(.system(size: 10))
+                            .controlSize(.small)
+                            Button {
+                                model.pasteAction(toButton: index)
+                            } label: {
+                                Image(systemName: "doc.on.clipboard")
+                            }
+                            .help("把复制的动作贴到这个按键")
+                            .font(.system(size: 10))
+                            .controlSize(.small)
+                            .disabled(model.copiedAction == nil)
+                            Menu("改为…") {
                                 ForEach(HIDPPOnboardCatalog.mouseButtons, id: \.value) { b in
                                     Button(b.label) {
                                         model.setAction(.mouseButton(b.value), forButton: index)
                                     }
                                 }
                                 Divider()
-                                ForEach(HIDPPOnboardCatalog.deviceFunctions, id: \.value) { f in
-                                    Button(f.label) {
-                                        model.setAction(.deviceFunction(f.value), forButton: index)
+                                // 常用系统快捷键（复制 / 粘贴 / 剪切 …）：
+                                // 用户明确要求「让某个按键变成复制/粘贴」，必须一眼能找到。
+                                Menu("快捷键…") {
+                                    ForEach(HIDPPOnboardCatalog.shortcuts, id: \.label) { sc in
+                                        Button(sc.label) {
+                                            model.setAction(.modifierKey(modifiers: sc.modifiers, key: sc.key),
+                                                            forButton: index)
+                                        }
+                                    }
+                                }
+                                Divider()
+                                // 设备功能有 15 项，直接铺开会把菜单撑得很长 →
+                                // 折进子菜单，「改为」本身只剩几行。
+                                Menu("设备功能…") {
+                                    ForEach(HIDPPOnboardCatalog.deviceFunctions, id: \.value) { f in
+                                        Button(f.label) {
+                                            model.setAction(.deviceFunction(f.value), forButton: index)
+                                        }
                                     }
                                 }
                                 Divider()
                                 Button("无动作") { model.setAction(.disabled, forButton: index) }
-                                Divider()
-                                Button("复制这个动作") { model.copyAction(fromButton: index) }
-                                Button("粘贴到这一个") { model.pasteAction(toButton: index) }
-                                    .disabled(model.copiedAction == nil)
                                 if !model.macroText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     Divider()
                                     Button("使用上面输入的宏") {

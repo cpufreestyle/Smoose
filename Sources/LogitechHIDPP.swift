@@ -932,6 +932,10 @@ enum HIDPPOnboard {
         let gbuttonCount: Int
         let sectorSize: Int
         let profiles: [ProfileSummary]
+        /// 各档位的原始扇区字节（sector → 255 字节）。
+        /// 总览里已经把扇区读出来了，界面直接用这份底稿，
+        /// 不要再为每个档位重开一次会话重读一遍（慢，而且白白多开 5 次 IOHID 会话）。
+        let rawSectors: [Int: [UInt8]]
     }
 
     enum WriteVerdict: Equatable {
@@ -1038,10 +1042,12 @@ enum HIDPPOnboard {
                 chunk = session.requestOnce(feature, 0x50, [page, 0x00, 0x00, UInt8(offset & 0xFF)], timeout: 0.5)
             }
             var summaries: [ProfileSummary] = []
+            var rawSectors: [Int: [UInt8]] = [:]
             for header in headers {
                 guard let bytes = readSector(session: session, feature: feature,
                                             sector: header.sector, size: sectorSize),
                       bytes.count == sectorSize else { continue }
+                rawSectors[header.sector] = bytes
                 let profile = HIDPPOnboardProfile(raw: bytes, buttonCount: buttons)
                 summaries.append(ProfileSummary(
                     sector: header.sector,
@@ -1058,7 +1064,8 @@ enum HIDPPOnboard {
                             buttonCount: buttons,
                             gbuttonCount: gbuttons,
                             sectorSize: sectorSize,
-                            profiles: summaries)
+                            profiles: summaries,
+                            rawSectors: rawSectors)
         }
     }
 
@@ -1191,7 +1198,10 @@ final class OnboardProfilesModel: ObservableObject {
                 var loaded: [Int: HIDPPOnboardProfile] = [:]
                 self.originals.removeAll()      // 先清掉旧档位的原始字节，别把新读的在下面冲掉
                 for profile in overview.profiles {
-                    if let bytes = HIDPPOnboard.readProfileBytes(sector: profile.sector) {
+                    // 总览里已经把扇区读出来了，直接用；读不到才单独再读一次。
+                    let bytes = overview.rawSectors[profile.sector]
+                        ?? HIDPPOnboard.readProfileBytes(sector: profile.sector)
+                    if let bytes {
                         loaded[profile.sector] = HIDPPOnboardProfile(raw: bytes,
                                                                     buttonCount: overview.buttonCount)
                         self.originals[profile.sector] = bytes
@@ -1203,6 +1213,9 @@ final class OnboardProfilesModel: ObservableObject {
                     self.selectedSector = first.sector
                 }
                 self.refreshDraft()
+                // 重新读取 = 放弃未写入的改动，待写入计数必须跟着归零
+                // （以前这里不重算，「重新读取板载档位」之后橙色提示还挂着 —— 2026-11-30 真机复现）。
+                self.refreshPending()
             }
         }
     }
@@ -1339,6 +1352,9 @@ final class OnboardProfilesModel: ObservableObject {
         pendingChangeCount = count
         if count > 0 {
             statusText = "有 \(count) 处改动**还没写进鼠标** —— 点「写入到鼠标」才会生效"
+        } else if let overview {
+            statusText = "板上模式：\(overview.onboardEnabled ? "启用（鼠标按板载配置走）" : "关闭（由主机控制）")"
+                + " · 当前档位 \(overview.activeProfile) · 共 \(overview.count) 个"
         }
     }
 

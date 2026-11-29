@@ -390,6 +390,26 @@ public enum HIDPPOnboardCatalog {
         (0x0B, "G-Shift"), (0x0C, "电池状态"), (0x0D, "选择档位"), (0x0E, "模式切换"),
     ]
 
+    /// 常用系统快捷键动作（2026-11-30 第五十三轮）。
+    ///
+    /// 用户诉求：「我要让按键 7 有复制、按键 8 有粘贴」—— 即把鼠标的物理按键
+    /// 设成系统快捷键。板载动作格式里本来就有这一类
+    /// （`80 02 <修饰键> <键码>`），只是**目录里没列出来**，用户改不了。
+    ///
+    /// 修饰键位（与 Solaar 的 KEYMOD 一致）：Ctrl 0x01 / Shift 0x02 / Alt 0x04 / GUI 0x08。
+    /// 键码是 HID 键盘用法码（a=0x04 … z=0x1d）。
+    public static let shortcuts: [(label: String, modifiers: UInt8, key: UInt8)] = [
+        ("复制（Ctrl+C）", 0x01, 0x06),
+        ("粘贴（Ctrl+V）", 0x01, 0x19),
+        ("剪切（Ctrl+X）", 0x01, 0x1B),
+        ("全选（Ctrl+A）", 0x01, 0x04),
+        ("撤销（Ctrl+Z）", 0x01, 0x1D),
+        ("重做（Ctrl+Shift+Z）", 0x03, 0x1D),
+        ("查找（Ctrl+F）", 0x01, 0x09),
+        ("打印（Ctrl+P）", 0x01, 0x13),
+        ("保存（Ctrl+S）", 0x01, 0x16),
+    ]
+
     public static func mouseButtonLabel(_ value: UInt16) -> String {
         mouseButtons.first { $0.value == value }?.label ?? "鼠标键 0x" + String(value, radix: 16)
     }

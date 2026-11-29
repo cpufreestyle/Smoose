@@ -1961,6 +1961,31 @@ require(HIDPPOnboardAction.executeMacro(sector: 7, address: 0x0102).bytes == [0x
 require(HIDPPOnboardAction.macro(behavior: 1, sector: 6, address: 0).bytes == [0x10, 0x06, 0x00, 0x00],
         "H47t 停止宏的行为位必须原样编码回去（不能变成执行宏）")
 
+
+// ---- H52 常用系统快捷键动作（复制 / 粘贴 …）（2026-11-30 第五十三轮）----
+// 用户诉求：「我要让按键 7 有复制、按键 8 有粘贴」—— 把鼠标的物理按键设成系统快捷键。
+// 板载格式里本来就有这一类（80 02 <修饰键> <键码>），只是目录里没列出来，用户根本改不了。
+require(HIDPPOnboardCatalog.shortcuts.contains { $0.label.hasPrefix("复制") },
+        "H52a 快捷键目录必须有「复制」")
+require(HIDPPOnboardCatalog.shortcuts.contains { $0.label.hasPrefix("粘贴") },
+        "H52b 快捷键目录必须有「粘贴」")
+let h52Copy = HIDPPOnboardCatalog.shortcuts.first { $0.label.hasPrefix("复制") }!
+let h52Paste = HIDPPOnboardCatalog.shortcuts.first { $0.label.hasPrefix("粘贴") }!
+require(HIDPPOnboardAction.modifierKey(modifiers: h52Copy.modifiers, key: h52Copy.key).bytes
+        == [0x80, 0x02, 0x01, 0x06],
+        "H52c 复制（Ctrl+C）必须编码成 80 02 01 06")
+require(HIDPPOnboardAction.modifierKey(modifiers: h52Paste.modifiers, key: h52Paste.key).bytes
+        == [0x80, 0x02, 0x01, 0x19],
+        "H52d 粘贴（Ctrl+V）必须编码成 80 02 01 19")
+require(HIDPPOnboardAction.parse([0x80, 0x02, 0x01, 0x19])
+        == .modifierKey(modifiers: 0x01, key: 0x19),
+        "H52e 快捷键动作必须能原样解析回来（写回不能把用户的快捷键改坏）")
+require(HIDPPOnboardAction.parse([0x80, 0x02, 0x03, 0x1D])
+        == .modifierKey(modifiers: 0x03, key: 0x1D),
+        "H52f Ctrl+Shift 组合（0x03）必须能解析")
+require(HIDPPOnboardAction.modifierKey(modifiers: 0x01, key: 0x1D).label.contains("Z"),
+        "H52g 快捷键动作要能显示成可读的文案")
+
 if failures == 0 { print("H-OK") } else { exit(1) }
 HSWIFT
 if "$SWIFTC" $SMOOSE_SWIFT_EXTRA -Onone -sdk "$SDK" -target arm64-apple-macos14.0 -I Sources -o "$WORK/h" \
@@ -2245,8 +2270,11 @@ echo "== H48_W: 板载档位的复制/粘贴接线（2026-11-29 第四十九轮�
 H48WFAILS=""
 /bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func copyAction' || H48WFAILS="$H48WFAILS H48Wa"
 /bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func pasteAction' || H48WFAILS="$H48WFAILS H48Wb"
-/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '复制这个动作' || H48WFAILS="$H48WFAILS H48Wc"
-/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '粘贴到这一个' || H48WFAILS="$H48WFAILS H48Wd"
+# 2026-11-30：复制/粘贴从「改为」菜单底部搬到了**每个按键行上的小按钮**
+# （那个菜单有 30 多项，复制/粘贴埋在最底下要点开长菜单才够得着）。
+# 守卫盯**行为**（调用了哪个方法），不盯文案。
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'model.copyAction(fromButton:' || H48WFAILS="$H48WFAILS H48Wc"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'model.pasteAction(toButton:' || H48WFAILS="$H48WFAILS H48Wd"
 /bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'pasteMacroFromClipboard' || H48WFAILS="$H48WFAILS H48We"
 /bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'copyMacroToClipboard' || H48WFAILS="$H48WFAILS H48Wf"
 if [ -z "$H48WFAILS" ]; then ok "H48_W 复制/粘贴（动作复制 + 宏剪贴板互通）"; else bad "H48_W 复制/粘贴没接上$H48WFAILS"; fi
@@ -2274,6 +2302,13 @@ if [ "$H50MANAGER" != "2" ]; then H50WFAILS="$H50WFAILS H50Wa(枚举样板应只
 /bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'scheduleSettingsContentRelease' || H50WFAILS="$H50WFAILS H50Wd"
 /bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'w.contentView = nil' || H50WFAILS="$H50WFAILS H50We"
 if [ -z "$H50WFAILS" ]; then ok "H50_W 精简与资源释放（枚举统一 / 同 options 关闭 / 关窗释放内容）"; else bad "H50_W$H50WFAILS"; fi
+
+echo "== H52_W: 快捷键动作接线（2026-11-30 第五十三轮）=="
+H52WFAILS=""
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '快捷键…' || H52WFAILS="$H52WFAILS H52Wa"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'HIDPPOnboardCatalog.shortcuts' || H52WFAILS="$H52WFAILS H52Wb"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'modifierKey(modifiers: sc.modifiers' || H52WFAILS="$H52WFAILS H52Wc"
+if [ -z "$H52WFAILS" ]; then ok "H52_W 快捷键动作（菜单子项 / 目录 / 赋值）"; else bad "H52_W 快捷键动作没接上$H52WFAILS"; fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
 # 背景（用户 2026-11-06 反馈「鼠标静置后再动起步发黏、慢慢恢复正常」）：
