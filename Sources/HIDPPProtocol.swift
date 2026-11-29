@@ -258,3 +258,287 @@ public enum HIDPPDPIWrite {
         return r == target ? .verified : .readBackMismatch(r)
     }
 }
+
+// MARK: - 板载内存档位（Onboard Profiles，HID++ 特性 0x8100）
+//
+// 2026-11-29 真机取证（G502 X LIGHTSPEE，接收器 PID 0xC547，devIdx=1 即配对的鼠标）：
+//   · 该鼠标支持 0x8100，featureIndex=9；
+//   · fn 0x00：memory=1、count=5（5 个档位）、buttons=11、sectors=16、size=255、shift=10；
+//   · profile 头（fn 0x50）：扇区 1..5，启用的是 1、2；
+//   · 扇区 255 字节，末 2 字节是 **CRC-16/CCITT（init 0xFFFF、poly 0x1021、大端）**，
+//     实测算出来的 0x99f4 与设备存的完全一致 → 布局与 CRC 算法都验证过了，可以安全写回。
+//
+// 扇区布局（本机实测 + 与公开协议一致）：
+//   [0]        报告率索引（1 = 1ms = 1000Hz）
+//   [1]        默认 DPI 档下标   [2] Shift DPI 档下标
+//   [3..<13]   5 个 DPI（每档 2 字节小端）
+//   [13..<16]  RGB               [16] 电源模式   [17] 角度吸附
+//   [18..<20]  写入计数          [20..<32] 保留
+//   [28..<30]  按下超时         [30..<32] 抬起超时
+//   [32..<76]  11 个按键（常规层，每键 4 字节）
+//   [96..<140] 11 个按键（G-Shift 层，每键 4 字节）
+//   [160..<208] 名字（UTF-16LE）
+//   [208..<252] 灯光效果（4 段 × 11 字节）
+//   [253..<255] CRC
+//
+// 本文件只放纯逻辑（不碰硬件），harness 可离线断言。
+
+/// 板载档位里一个按键的动作（4 字节）。
+public enum HIDPPOnboardAction: Equatable {
+    /// 无动作（`ff ff ff ff`）
+    case disabled
+    /// 触发另一个鼠标键（`80 01 <值 2 字节大端>`）
+    case mouseButton(UInt16)
+    /// 键盘组合键（`80 02 <修饰键> <键码>`）
+    case modifierKey(modifiers: UInt8, key: UInt8)
+    /// 媒体键（`80 03 <值 2 字节大端>`）
+    case consumerKey(UInt16)
+    /// 设备自身的特殊功能（`90 <功能码> 00 00`）
+    case deviceFunction(UInt8)
+    /// 读不懂的原始 4 字节 —— 原样保留，绝不擅自改写
+    case raw([UInt8])
+
+    /// 从 4 字节解析。
+    public static func parse(_ bytes: [UInt8]) -> HIDPPOnboardAction {
+        guard bytes.count >= 4 else { return .raw(Array(bytes)) }
+        let b = Array(bytes.prefix(4))
+        if b[0] == 0xFF && b[1] == 0xFF && b[2] == 0xFF && b[3] == 0xFF { return .disabled }
+        switch b[0] >> 4 {
+        case 0x8:
+            switch b[1] {
+            case 0x01: return .mouseButton((UInt16(b[2]) << 8) | UInt16(b[3]))
+            case 0x02: return .modifierKey(modifiers: b[2], key: b[3])
+            case 0x03: return .consumerKey((UInt16(b[2]) << 8) | UInt16(b[3]))
+            case 0x00: return .disabled
+            default: return .raw(b)
+            }
+        case 0x9:
+            return .deviceFunction(b[1])
+        default:
+            return .raw(b)
+        }
+    }
+
+    /// 编码回 4 字节。
+    ///
+    /// 注意：设备自身的 FUNCTION 动作实测就是 `90 <码> 00 00`（第三字节 0x00），
+    /// 与某些公开实现的写法不同 —— 这里以**本机实测**为准。
+    public var bytes: [UInt8] {
+        switch self {
+        case .disabled: return [0xFF, 0xFF, 0xFF, 0xFF]
+        case .mouseButton(let v): return [0x80, 0x01, UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+        case .modifierKey(let m, let k): return [0x80, 0x02, m, k]
+        case .consumerKey(let v): return [0x80, 0x03, UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+        case .deviceFunction(let c): return [0x90, c, 0x00, 0x00]
+        case .raw(let b): return Array(b.prefix(4))
+        }
+    }
+
+    /// 展示用文案。
+    public var label: String {
+        switch self {
+        case .disabled: return "无动作"
+        case .mouseButton(let v): return HIDPPOnboardCatalog.mouseButtonLabel(v)
+        case .modifierKey(let m, let k):
+            return "键盘 " + HIDPPOnboardCatalog.modifierLabel(m) + HIDPPOnboardCatalog.keyLabel(k)
+        case .consumerKey(let v): return "媒体键 " + HIDPPOnboardCatalog.consumerLabel(v)
+        case .deviceFunction(let c): return HIDPPOnboardCatalog.functionLabel(c)
+        case .raw(let b):
+            return "自定义（" + b.map { String(format: "%02x", $0) }.joined(separator: " ") + "）"
+        }
+    }
+
+    /// 是否是「设备出厂就有的那个动作」之外的改写（写回前用于提示）。
+    public var isKnown: Bool {
+        switch self {
+        case .disabled, .mouseButton, .deviceFunction: return true
+        case .modifierKey, .consumerKey: return true
+        case .raw: return false
+        }
+    }
+}
+
+/// 板载动作的可选目录（界面上给用户挑的那些）。
+public enum HIDPPOnboardCatalog {
+    /// 鼠标键位值 → 名称（本机实测：01 左、02 右、04 中、08 后退、10 前进）
+    public static let mouseButtons: [(value: UInt16, label: String)] = [
+        (0x01, "鼠标左键"), (0x02, "鼠标右键"), (0x04, "鼠标中键"),
+        (0x08, "后退键"), (0x10, "前进键"),
+    ]
+
+    /// 设备特殊功能码 → 名称
+    public static let deviceFunctions: [(value: UInt8, label: String)] = [
+        (0x00, "无动作"), (0x01, "左倾"), (0x02, "右倾"),
+        (0x03, "下一个 DPI"), (0x04, "上一个 DPI"), (0x05, "循环 DPI"),
+        (0x06, "默认 DPI"), (0x07, "按住切 DPI（Shift+DPI）"),
+        (0x08, "下一个档位"), (0x09, "上一个档位"), (0x0A, "循环档位"),
+        (0x0B, "G-Shift"), (0x0C, "电池状态"), (0x0D, "选择档位"), (0x0E, "模式切换"),
+    ]
+
+    public static func mouseButtonLabel(_ value: UInt16) -> String {
+        mouseButtons.first { $0.value == value }?.label ?? "鼠标键 0x" + String(value, radix: 16)
+    }
+
+    public static func functionLabel(_ code: UInt8) -> String {
+        deviceFunctions.first { $0.value == code }?.label
+            ?? "设备功能 0x" + String(code, radix: 16)
+    }
+
+    /// 修饰键位掩码（第二个字节）→ 名称。
+    public static func modifierLabel(_ mask: UInt8) -> String {
+        var parts: [String] = []
+        if mask & 0x01 != 0 { parts.append("Ctrl") }
+        if mask & 0x02 != 0 { parts.append("Shift") }
+        if mask & 0x04 != 0 { parts.append("Alt") }
+        if mask & 0x08 != 0 { parts.append("GUI") }
+        return parts.isEmpty ? "" : parts.joined(separator: "+") + "+"
+    }
+
+    /// 键码 → 名称（只列常见键，未列的显示原始码）。
+    public static func keyLabel(_ code: UInt8) -> String {
+        switch code {
+        case 0x04: return "A"; case 0x05: return "B"; case 0x06: return "C"
+        case 0x07: return "D"; case 0x08: return "E"; case 0x09: return "F"
+        case 0x0A: return "G"; case 0x0B: return "H"; case 0x0C: return "I"
+        case 0x0D: return "J"; case 0x0E: return "K"; case 0x0F: return "L"
+        case 0x10: return "M"; case 0x11: return "N"; case 0x12: return "O"
+        case 0x13: return "P"; case 0x14: return "Q"; case 0x15: return "R"
+        case 0x16: return "S"; case 0x17: return "T"; case 0x18: return "U"
+        case 0x19: return "V"; case 0x1A: return "W"; case 0x1B: return "X"
+        case 0x1C: return "Y"; case 0x1D: return "Z"
+        case 0x1E: return "1"; case 0x1F: return "2"; case 0x20: return "3"
+        case 0x21: return "4"; case 0x22: return "5"; case 0x23: return "6"
+        case 0x24: return "7"; case 0x25: return "8"; case 0x26: return "9"
+        case 0x27: return "0"
+        case 0x28: return "回车"; case 0x29: return "Esc"; case 0x2A: return "退格"
+        case 0x2B: return "Tab"; case 0x2C: return "空格"; case 0x2D: return "减号"
+        case 0x2E: return "等于"; case 0x2F: return "左方括号"; case 0x30: return "右方括号"
+        case 0x31: return "反斜杠"; case 0x33: return "分号"; case 0x34: return "单引号"
+        case 0x35: return "重音键"; case 0x36: return "逗号"; case 0x37: return "句号"
+        case 0x38: return "斜杠"; case 0x39: return "大写锁定"
+        case 0x3A: return "F1"; case 0x3B: return "F2"; case 0x3C: return "F3"
+        case 0x3D: return "F4"; case 0x3E: return "F5"; case 0x3F: return "F6"
+        case 0x40: return "F7"; case 0x41: return "F8"; case 0x42: return "F9"
+        case 0x43: return "F10"; case 0x44: return "F11"; case 0x45: return "F12"
+        default: return "键码 0x" + String(code, radix: 16)
+        }
+    }
+
+    /// 媒体键码 → 名称
+    public static func consumerLabel(_ code: UInt16) -> String {
+        switch code {
+        case 0x00E2: return "静音"; case 0x00E9: return "音量+"
+        case 0x00EA: return "音量-"; case 0x00CD: return "播放/暂停"
+        case 0x00B5: return "下一曲"; case 0x00B6: return "上一曲"
+        case 0x00B3: return "停止"; default: return "0x" + String(code, radix: 16)
+        }
+    }
+}
+
+/// 一个板载档位（= 一个扇区）的可编辑部分 + 原始字节。
+///
+/// 保留 `raw` 是关键：除了我们显式改的字段，其余字节原样带回，
+/// 这样写回时不会把设备自己的保留位、灯光效果、写计数抹掉。
+public struct HIDPPOnboardProfile: Equatable {
+    public static let sectorSize = 255
+
+    /// 扇区原始字节（含末尾 CRC）
+    public var raw: [UInt8]
+    /// 常规层按键动作（11 个 × 4 字节）
+    public var buttons: [HIDPPOnboardAction]
+    /// G-Shift 层按键动作
+    public var gbuttons: [HIDPPOnboardAction]
+
+    /// 按键槽位数量。**不能从字节长度猜** —— 扇区里给 16 个槽留了位置，
+    /// 但真正有几个键是设备上报的（本机 11 个，来自特性 0x8100 的 fn 0x00）。
+    public let buttonCount: Int
+
+    /// - Parameter buttonCount: 设备上报的按键数量（fn 0x00 的 buttons 字段）。
+    public init(raw: [UInt8], buttonCount: Int) {
+        self.raw = raw
+        self.buttonCount = max(0, min(buttonCount, 16))
+        let count = self.buttonCount
+        var normal: [HIDPPOnboardAction] = []
+        var shifted: [HIDPPOnboardAction] = []
+        for i in 0..<count {
+            let off = 32 + i * 4
+            if off + 4 <= raw.count {
+                normal.append(HIDPPOnboardAction.parse(Array(raw[off..<off + 4])))
+            }
+            let goff = 96 + i * 4
+            if goff + 4 <= raw.count {
+                shifted.append(HIDPPOnboardAction.parse(Array(raw[goff..<goff + 4])))
+            }
+        }
+        self.buttons = normal
+        self.gbuttons = shifted
+    }
+
+    public var reportRateIndex: UInt8 { raw.count > 0 ? raw[0] : 0 }
+    public var defaultDPIIndex: UInt8 { raw.count > 1 ? raw[1] : 0 }
+    public var shiftDPIIndex: UInt8 { raw.count > 2 ? raw[2] : 0 }
+    public var dpiValues: [Int] {
+        (0..<5).compactMap { i in
+            let off = 3 + i * 2
+            guard off + 2 <= raw.count else { return nil }
+            return Int(raw[off]) | (Int(raw[off + 1]) << 8)
+        }
+    }
+    public var name: String {
+        guard raw.count >= 208 else { return "" }
+        let slice = Array(raw[160..<208])
+        let text = String(data: Data(slice), encoding: .utf16LittleEndian) ?? ""
+        return text.replacingOccurrences(of: "\u{0}", with: "")
+            .replacingOccurrences(of: "\u{ffff}", with: "")
+    }
+
+    /// 改某个常规层按键的动作（只动那 4 字节）。
+    public mutating func setButton(_ index: Int, action: HIDPPOnboardAction) {
+        let off = 32 + index * 4
+        guard off + 4 <= raw.count else { return }
+        let bytes = action.bytes
+        for i in 0..<4 { raw[off + i] = bytes[i] }
+        buttons[index] = action
+    }
+
+    /// 改某个 G-Shift 层按键的动作。
+    public mutating func setGButton(_ index: Int, action: HIDPPOnboardAction) {
+        let off = 96 + index * 4
+        guard off + 4 <= raw.count else { return }
+        let bytes = action.bytes
+        for i in 0..<4 { raw[off + i] = bytes[i] }
+        gbuttons[index] = action
+    }
+
+    /// 重新计算 CRC 并写回末尾两字节（**写扇区前必须做**）。
+    public mutating func refreshChecksum() {
+        guard raw.count >= 2 else { return }
+        let body = Array(raw.prefix(raw.count - 2))
+        let crc = HIDPPOnboardCRC.crc16(body)
+        raw[raw.count - 2] = UInt8((crc >> 8) & 0xFF)
+        raw[raw.count - 1] = UInt8(crc & 0xFF)
+    }
+
+    /// 校验设备存下来的 CRC 是否与内容一致（读回校验用）。
+    public var checksumValid: Bool {
+        guard raw.count >= 2 else { return false }
+        let body = Array(raw.prefix(raw.count - 2))
+        let stored = (UInt16(raw[raw.count - 2]) << 8) | UInt16(raw[raw.count - 1])
+        return stored == HIDPPOnboardCRC.crc16(body)
+    }
+}
+
+/// CRC-16/CCITT（init 0xFFFF、poly 0x1021、不反转、结果大端）。
+/// 本机实测：设备扇区末尾两字节存的值与本算法算出来的一致（0x99f4）。
+public enum HIDPPOnboardCRC {
+    public static func crc16(_ data: [UInt8]) -> UInt16 {
+        var crc: UInt16 = 0xFFFF
+        for byte in data {
+            crc ^= UInt16(byte) << 8
+            for _ in 0..<8 {
+                crc = (crc & 0x8000) != 0 ? (crc << 1) ^ 0x1021 : crc << 1
+            }
+        }
+        return crc
+    }
+}

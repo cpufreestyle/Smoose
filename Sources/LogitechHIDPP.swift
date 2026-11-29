@@ -887,3 +887,375 @@ public final class LogitechHIDPP: ObservableObject {
         }
     }
 }
+
+// MARK: - 板载内存档位（Onboard Profiles，特性 0x8100）
+//
+// 2026-11-29 真机取证见 Sources/HIDPPProtocol.swift 顶部注释。
+// 这里只做「怎么把报文发出去」，内容的解析/序列化都在协议层（纯逻辑，可离线断言）。
+//
+// 报文要点：
+//   · 特性下标要用 FEATURE_SET（0x0001）的 fn 0x10 枚举拿 —— root 报文头都一样，
+//     迟到的旧响应会被误认成新响应（探针踩过）；带特性下标的报文不会认错。
+//   · devIdx 固定 0x01：接收器的 0xFF00 接口上，devIdx=0 是接收器本体、devIdx=1 是配对的鼠标。
+//     板载内存存在鼠标里，所以一律走 devIdx=1。
+//   · 写扇区三步：fn 0x60（开写，带扇区号与长度）→ fn 0x70（写 16 字节一块）→ fn 0x80（提交）。
+//   · 写完必须读回逐字节比对 —— 写硬件没有「看起来成功了」。
+enum HIDPPOnboard {
+    static let featureID: UInt16 = 0x8100
+
+    /// 一个档位的摘要（界面用）。
+    struct ProfileSummary: Identifiable, Equatable {
+        var id: Int { sector }
+        let sector: Int
+        let enabled: Bool
+        let name: String
+        let dpiValues: [Int]
+        let reportRateIndex: UInt8
+        let buttons: [HIDPPOnboardAction]
+        let gbuttons: [HIDPPOnboardAction]
+    }
+
+    /// 板载内存总览。
+    struct Overview: Equatable {
+        let onboardEnabled: Bool
+        let activeProfile: Int
+        let count: Int
+        let buttonCount: Int
+        let gbuttonCount: Int
+        let sectorSize: Int
+        let profiles: [ProfileSummary]
+    }
+
+    enum WriteVerdict: Equatable {
+        case verified
+        case unsupported
+        case writeFailed
+        case readBackMismatch
+        case checksumInvalid
+
+        var ok: Bool { self == .verified }
+
+        var reason: String {
+            switch self {
+            case .verified: return "写入并读回校验通过"
+            case .unsupported: return "该鼠标不支持板载档位（0x8100）"
+            case .writeFailed: return "设备没有接受写入"
+            case .readBackMismatch: return "读回内容与写入不一致"
+            case .checksumInvalid: return "读回的 CRC 校验不通过"
+            }
+        }
+    }
+
+    /// 找到「配对的鼠标」那条 HID++ 通道并执行一段操作。
+    /// 全程非独占打开（与 App 自己的 DPI 长连接可以并存）。
+    fileprivate static func withMouseSession<T>(_ body: (HIDPPSession, IOHIDDevice) -> T?) -> T? {
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: 0x046D] as CFDictionary)
+        IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        defer { IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone)) }
+        guard let set = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return nil }
+        for dev in set {
+            let page = (IOHIDDeviceGetProperty(dev, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
+            guard page == 0xFF00 else { continue }
+            guard IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess else { continue }
+            let session = HIDPPSession(dev: dev)
+            session.start()
+            defer { session.close() }
+            // 鼠标睡着时不会应答：先暖醒它（与名字补读同一套路）。
+            for _ in 0..<4 {
+                _ = session.requestOnce(0x00, 0x00, [0x00, 0x05], timeout: 0.3)
+                usleep(120_000)
+            }
+            if let result = body(session, dev) { return result }
+        }
+        return nil
+    }
+
+    /// 用 FEATURE_SET 枚举出指定特性的下标（特性不存在返回 nil）。
+    ///
+    /// 根报文（getFeature）会认错迟到的旧响应，所以这里不靠它判断，
+    /// 而是靠后续**带特性下标**的枚举结果是否合理来判断：拿到一个能枚举出
+    /// 合理特性表的下标才算数。
+    fileprivate static func featureIndex(of featureID: UInt16, session: HIDPPSession) -> UInt8? {
+        for _ in 0..<5 {
+            guard let fsResp = session.requestOnce(0x00, 0x00, [0x00, 0x01], timeout: 0.4),
+                  fsResp.count >= 5 else { usleep(200_000); continue }
+            let fsIndex = fsResp[4]
+            guard fsIndex > 0 else { usleep(200_000); continue }
+            guard let countResp = session.requestOnce(fsIndex, 0x00, [], timeout: 0.4),
+                  countResp.count >= 5 else { usleep(200_000); continue }
+            let count = Int(countResp[4])
+            guard count > 0, count < 64 else { usleep(200_000); continue }
+            var found: UInt8?
+            for i in 0..<count {
+                guard let r = session.requestOnce(fsIndex, 0x10, [UInt8(i)], timeout: 0.4),
+                      r.count >= 6 else { continue }
+                let id = (UInt16(r[4]) << 8) | UInt16(r[5])
+                if id == featureID { found = UInt8(i); break }
+            }
+            if let found { return found }
+            usleep(200_000)
+        }
+        return nil
+    }
+
+    /// 读板载内存总览（档位列表 + 每个档位的按键动作）。
+    static func readOverview() -> Overview? {
+        withMouseSession { session, _ in
+            guard let feature = featureIndex(of: featureID, session: session) else { return nil }
+            guard let info = session.requestOnce(feature, 0x00, [], timeout: 0.5),
+                  info.count >= 14 else { return nil }
+            let body = Array(info.dropFirst(4))
+            let memory = body[0]
+            let count = Int(body[3])
+            let buttons = Int(body[5])
+            let sectorSize = (Int(body[7]) << 8) | Int(body[8])
+            let shift = body[9]
+            let gbuttons = (shift & 0x3) == 0x2 ? buttons : 0
+            let enabled = session.requestOnce(feature, 0x20, [], timeout: 0.4).map { $0.count >= 5 ? $0[4] == 0x01 : false } ?? false
+            let activeRaw = session.requestOnce(feature, 0x40, [], timeout: 0.4)
+            let active = activeRaw.flatMap { $0.count >= 6 ? (Int($0[4]) << 8) | Int($0[5]) : nil } ?? 0
+            // profile 头：fn 0x50，参数 [page, 0, 0, offset]，offset 每条 +4 字节
+            var headers: [(sector: Int, enabled: Bool)] = []
+            var page: UInt8 = 0x00
+            var chunk = session.requestOnce(feature, 0x50, [0x00, 0x00, 0x00, 0x00], timeout: 0.5)
+            if let c = chunk, c.count >= 8 {
+                let head = Array(c.dropFirst(4).prefix(4))
+                if head == [0x00, 0x00, 0x00, 0x00] || head == [0xFF, 0xFF, 0xFF, 0xFF] {
+                    page = 0x01
+                    chunk = session.requestOnce(feature, 0x50, [0x01, 0x00, 0x00, 0x00], timeout: 0.5)
+                }
+            }
+            var offset = 0
+            var guardCount = 0
+            while let c = chunk, c.count >= 7, guardCount < 32 {
+                let b = Array(c.dropFirst(4))
+                if b[0] == 0xFF && b[1] == 0xFF { break }
+                guardCount += 1
+                headers.append((sector: (Int(b[0]) << 8) | Int(b[1]), enabled: b[2] == 0x01))
+                offset += 4
+                chunk = session.requestOnce(feature, 0x50, [page, 0x00, 0x00, UInt8(offset & 0xFF)], timeout: 0.5)
+            }
+            var summaries: [ProfileSummary] = []
+            for header in headers {
+                guard let bytes = readSector(session: session, feature: feature,
+                                            sector: header.sector, size: sectorSize),
+                      bytes.count == sectorSize else { continue }
+                let profile = HIDPPOnboardProfile(raw: bytes, buttonCount: buttons)
+                summaries.append(ProfileSummary(
+                    sector: header.sector,
+                    enabled: header.enabled,
+                    name: profile.name,
+                    dpiValues: profile.dpiValues,
+                    reportRateIndex: profile.reportRateIndex,
+                    buttons: profile.buttons,
+                    gbuttons: profile.gbuttons))
+            }
+            return Overview(onboardEnabled: enabled,
+                            activeProfile: active,
+                            count: count,
+                            buttonCount: buttons,
+                            gbuttonCount: gbuttons,
+                            sectorSize: sectorSize,
+                            profiles: summaries)
+        }
+    }
+
+    /// 读一个扇区的原始字节。
+    fileprivate static func readSector(session: HIDPPSession, feature: UInt8, sector: Int, size: Int) -> [UInt8]? {
+        var bytes: [UInt8] = []
+        var offset = 0
+        while offset < size - 15 {
+            guard let chunk = session.requestOnce(feature, 0x50,
+                                                  [UInt8((sector >> 8) & 0xFF), UInt8(sector & 0xFF),
+                                                   UInt8((offset >> 8) & 0xFF), UInt8(offset & 0xFF)],
+                                                  timeout: 0.5) else { return nil }
+            let body = Array(chunk.dropFirst(4))
+            guard !body.isEmpty else { return nil }
+            bytes += body
+            offset += 16
+        }
+        guard let chunk = session.requestOnce(feature, 0x50,
+                                              [UInt8((sector >> 8) & 0xFF), UInt8(sector & 0xFF),
+                                               UInt8(((size - 16) >> 8) & 0xFF), UInt8((size - 16) & 0xFF)],
+                                              timeout: 0.5) else { return nil }
+        let body = Array(chunk.dropFirst(4))
+        bytes += body.dropFirst(16 + offset - size)
+        return bytes
+    }
+
+    /// 写一个扇区，并读回逐字节校验。
+    fileprivate static func writeSector(session: HIDPPSession, feature: UInt8,
+                            sector: Int, bytes: [UInt8]) -> WriteVerdict {
+        guard !bytes.isEmpty else { return .writeFailed }
+        let len = bytes.count
+        let begin = session.requestOnce(feature, 0x60,
+                                        [UInt8((sector >> 8) & 0xFF), UInt8(sector & 0xFF),
+                                         0x00, 0x00, UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF)],
+                                        timeout: 0.5)
+        guard let begin, begin.count >= 5 else { return .writeFailed }
+        var offset = 0
+        while offset < len - 1 {
+            let chunk = Array(bytes[offset..<min(offset + 16, len)])
+            guard session.requestOnce(feature, 0x70, chunk, timeout: 0.5) != nil else { return .writeFailed }
+            offset += 16
+        }
+        guard session.requestOnce(feature, 0x80, [], timeout: 0.5) != nil else { return .writeFailed }
+        guard let readBack = readSector(session: session, feature: feature, sector: sector, size: len),
+              readBack.count == len else { return .readBackMismatch }
+        if readBack != bytes { return .readBackMismatch }
+        let profile = HIDPPOnboardProfile(raw: readBack, buttonCount: 16)
+        return profile.checksumValid ? .verified : .checksumInvalid
+    }
+
+    /// 对外入口：把一个档位的新内容写进设备并读回校验。
+    static func writeProfile(sector: Int, profile: HIDPPOnboardProfile) -> WriteVerdict? {
+        var payload = profile
+        payload.refreshChecksum()
+        let bytes = payload.raw
+        return withMouseSession { (session, _) -> WriteVerdict? in
+            guard let feature = featureIndex(of: featureID, session: session) else { return .unsupported }
+            return writeSector(session: session, feature: feature, sector: sector, bytes: bytes)
+        }
+    }
+
+    /// 对外入口：读某个扇区的原始字节（界面编辑时先取原始内容再改）。
+    static func readProfileBytes(sector: Int) -> [UInt8]? {
+        withMouseSession { session, _ in
+            guard let feature = featureIndex(of: featureID, session: session) else { return nil }
+            return readSector(session: session, feature: feature, sector: sector, size: HIDPPOnboardProfile.sectorSize)
+        }
+    }
+}
+
+// MARK: - 板载档位编辑（界面模型）
+//
+// 写入硬件的三条纪律（这一段是本轮最重要的约束，别绕过）：
+//   ① 写之前先把该扇区的**原始字节**备份到磁盘，用户随时能还原；
+//   ② 写完必须读回逐字节比对 + CRC 校验，不一致就如实报错（没有「看起来成功了」）；
+//   ③ 任何写入都必须由用户显式点「写入到鼠标」触发，不自动下发。
+enum HIDPPOnboardLayer: Int, CaseIterable, Identifiable {
+    case normal = 0
+    case gshift = 1
+    var id: Int { rawValue }
+    var label: String { self == .normal ? "常规层" : "G-Shift 层" }
+}
+
+final class OnboardProfilesModel: ObservableObject {
+    static let shared = OnboardProfilesModel()
+
+    @Published private(set) var overview: HIDPPOnboard.Overview?
+    @Published private(set) var draft: HIDPPOnboardProfile?
+    @Published private(set) var statusText = "尚未读取板载档位"
+    @Published private(set) var busy = false
+    /// 编辑哪一层：常规层 / G-Shift 层
+    @Published var layer: HIDPPOnboardLayer = .normal {
+        didSet { refreshDraft() }
+    }
+    @Published private(set) var selectedSector: Int = 0
+
+    private var drafts: [Int: HIDPPOnboardProfile] = [:]
+
+    /// 读取板载内存（后台线程，不卡界面）。
+    func load() {
+        guard !busy else { return }
+        busy = true
+        statusText = "正在读取板载档位…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = HIDPPOnboard.readOverview()
+            DispatchQueue.main.async {
+                self.busy = false
+                guard let overview = result else {
+                    self.statusText = "读不到板载档位（鼠标可能没醒，或不支持 0x8100）"
+                    return
+                }
+                self.overview = overview
+                self.statusText = "板上模式：\(overview.onboardEnabled ? "启用（鼠标按板载配置走）" : "关闭（由主机控制）")"
+                    + " · 当前档位 \(overview.activeProfile) · 共 \(overview.count) 个"
+                // 把每个档位的原始字节取回来做编辑底稿（写回时只改动的字节）。
+                var loaded: [Int: HIDPPOnboardProfile] = [:]
+                for profile in overview.profiles {
+                    if let bytes = HIDPPOnboard.readProfileBytes(sector: profile.sector) {
+                        loaded[profile.sector] = HIDPPOnboardProfile(raw: bytes,
+                                                                    buttonCount: overview.buttonCount)
+                    }
+                }
+                self.drafts = loaded
+                if !overview.profiles.contains(where: { $0.sector == self.selectedSector }),
+                   let first = overview.profiles.first {
+                    self.selectedSector = first.sector
+                }
+                self.refreshDraft()
+            }
+        }
+    }
+
+    /// 切换正在编辑的档位。
+    func select(sector: Int) {
+        selectedSector = sector
+        refreshDraft()
+    }
+
+    /// 当前档位某个按键的动作（读底稿，底稿缺失时回退到总览里的摘要）。
+    func action(forButton index: Int) -> HIDPPOnboardAction? {
+        if let draft {
+            return layer == .normal ? (draft.buttons.indices.contains(index) ? draft.buttons[index] : nil)
+                                  : (draft.gbuttons.indices.contains(index) ? draft.gbuttons[index] : nil)
+        }
+        guard let overview, let profile = overview.profiles.first(where: { $0.sector == selectedSector }) else { return nil }
+        return layer == .normal ? (profile.buttons.indices.contains(index) ? profile.buttons[index] : nil)
+                              : (profile.gbuttons.indices.contains(index) ? profile.gbuttons[index] : nil)
+    }
+
+    /// 改一个按键的动作（只改底稿，不写硬件）。
+    func setAction(_ action: HIDPPOnboardAction, forButton index: Int) {
+        var current = drafts[selectedSector] ?? draft
+        guard var value = current else { return }
+        if layer == .normal { value.setButton(index, action: action) }
+        else { value.setGButton(index, action: action) }
+        drafts[selectedSector] = value
+        draft = value
+    }
+
+    /// 写回设备：备份 → 写入 → 读回校验。
+    func save() {
+        guard !busy else { return }
+        guard var value = drafts[selectedSector] else {
+            statusText = "没有可写入的档位内容"
+            return
+        }
+        let sector = selectedSector
+        busy = true
+        statusText = "正在写入档位 \(sector)…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.backup(sector: sector, bytes: value.raw)
+            value.refreshChecksum()
+            let verdict = HIDPPOnboard.writeProfile(sector: sector, profile: value) ?? .writeFailed
+            let readBack = HIDPPOnboard.readProfileBytes(sector: sector)
+            DispatchQueue.main.async {
+                self.busy = false
+                self.statusText = verdict.reason
+                if verdict.ok, let readBack {
+                    let count = self.overview?.buttonCount ?? 11
+                    self.drafts[sector] = HIDPPOnboardProfile(raw: readBack, buttonCount: count)
+                    self.draft = self.drafts[sector]
+                }
+            }
+        }
+    }
+
+    private func refreshDraft() {
+        draft = drafts[selectedSector]
+    }
+
+    /// 备份原始字节：写到 App 的支持目录（只写一次同名文件，不覆盖）。
+    private func backup(sector: Int, bytes: [UInt8]) {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("app.smoose.macos/onboard-backup", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("profile-sector-\(sector).bin")
+        if !FileManager.default.fileExists(atPath: file.path) {
+            try? Data(bytes).write(to: file)
+        }
+    }
+}

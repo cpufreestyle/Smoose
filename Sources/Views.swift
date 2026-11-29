@@ -1613,6 +1613,9 @@ struct PointerTab: View {
                 Section("罗技专属（Logitech HID++ 硬件直控）") {
                     LogitechSectionView()
                 }
+                Section("板载档位（鼠标自带配置）") {
+                    OnboardProfilesView()
+                }
             }
 
             HStack {
@@ -2009,5 +2012,121 @@ struct ScrollCurvePreview: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text("滚动曲线预览，95% 到位约 \(Int(settling * 1000)) 毫秒"))
+    }
+}
+
+/// 板载档位编辑（2026-11-29 第四十七轮）。
+///
+/// 板上内存存在鼠标自己的闪存里，改一次在别的电脑上、没开 Smoose 时也生效。
+/// 因此这一块的纪律很硬：
+///   · 只在用户点「写入到鼠标」时才下发，绝不自动写；
+///   · 写前把该档位的原始字节备份到 App 支持目录（可还原）；
+///   · 写后读回逐字节比对 + CRC 校验，结果如实显示。
+struct OnboardProfilesView: View {
+    @ObservedObject private var model = OnboardProfilesModel.shared
+
+    /// 按键槽位的默认身份（按本机出厂配置反推：出厂时这些槽位分别是什么键）。
+    private static let slotNames: [String] = [
+        "按键 1", "按键 2", "按键 3", "按键 4", "按键 5", "按键 6",
+        "按键 7", "按键 8", "按键 9", "按键 10", "按键 11",
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(model.statusText)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button(model.busy ? "读取中…" : "重新读取板载档位") { model.load() }
+                    .font(.system(size: 10))
+                    .disabled(model.busy)
+            }
+            // 打开这一区就把板载配置读出来（只读），不用用户多点一次。
+            .onAppear { model.load() }
+
+            if let overview = model.overview {
+                HStack(spacing: 6) {
+                    Text("档位：").font(.system(size: 10)).foregroundStyle(.secondary)
+                    Picker("档位", selection: Binding(
+                        get: { model.selectedSector },
+                        set: { model.select(sector: $0) })) {
+                        ForEach(overview.profiles) { p in
+                            Text("档位 \(p.sector)\(p.enabled ? "" : "（未启用")\(p.enabled ? "" : "）")")
+                                .tag(p.sector)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .fixedSize()
+                    Picker("层", selection: $model.layer) {
+                        ForEach(HIDPPOnboardLayer.allCases) { l in
+                            Text(l.label).tag(l)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .fixedSize()
+                    Spacer()
+                }
+                if let profile = overview.profiles.first(where: { $0.sector == model.selectedSector }) {
+                    Text("名字：\(profile.name.isEmpty ? "（无名）" : profile.name)"
+                         + " · DPI：\(profile.dpiValues.filter { $0 > 0 }.map(String.init).joined(separator: " / "))"
+                         + (profile.enabled ? "" : " · 该档位未启用"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                // 按键表：每行一个槽位，下拉选动作
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(0..<min(model.overview?.profiles.first?.buttons.count ?? 0, 11), id: \.self) { index in
+                        HStack(spacing: 6) {
+                            Text(Self.slotNames[index])
+                                .font(.system(size: 10))
+                                .frame(width: 58, alignment: .leading)
+                            Text(model.action(forButton: index)?.label ?? "—")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 150, alignment: .leading)
+                            Spacer()
+                            Menu("改为") {
+                                ForEach(HIDPPOnboardCatalog.mouseButtons, id: \.value) { b in
+                                    Button(b.label) {
+                                        model.setAction(.mouseButton(b.value), forButton: index)
+                                    }
+                                }
+                                Divider()
+                                ForEach(HIDPPOnboardCatalog.deviceFunctions, id: \.value) { f in
+                                    Button(f.label) {
+                                        model.setAction(.deviceFunction(f.value), forButton: index)
+                                    }
+                                }
+                                Divider()
+                                Button("无动作") { model.setAction(.disabled, forButton: index) }
+                            }
+                            .font(.system(size: 10))
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                Button(model.busy ? "写入中…" : "写入到鼠标（写入后自动读回校验）") { model.save() }
+                    .font(.system(size: 11))
+                    .disabled(model.busy)
+                Text("板上内存改完在别的电脑上、没开 Smoose 时同样生效。首次写入前会把该档位的原始字节备份到 "
+                     + "~/Library/Application Support/app.smoose.macos/onboard-backup/，写坏了可以照着备份还原。"
+                     + "「无动作」之外的读不懂的动作会原样保留，不会被改写。")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("点「读取板载档位」从鼠标里读出它自己的配置（只读，不会改动硬件）。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }

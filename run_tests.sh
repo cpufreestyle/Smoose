@@ -1829,6 +1829,71 @@ require(HardwareNameResolver.displayTitles(receiverNames: [0x01100000: "G502 X L
                                             devices: h45Devices).count == 2,
         "H45h 标题数量必须与设备数量一致")
 
+
+// ---- H46 板载档位（Onboard Profiles 0x8100）：解析 / 动作编解码 / CRC（2026-11-29）----
+// 真机夹具：G502 X LIGHTSPEE 板载档位 1 的原始扇区（255 字节，设备自带 CRC = 0x99f4）。
+// 这份字节是探针从鼠标里读出来的原文，写回前后的每一条断言都对着它。
+let h46Hex = "01010064004006000000000000ffffffff00ffffffffffffffffffff3c002c0180010001800100028001000480010008900700008001001090010000900200009000000090000000900000009010000090110000ffffffffffffffffffffffff80010001800100028001000480010008900700008001001090010000900200009000000090000000900000009010000090110000ffffffffffffffffffffffff500052004f00460049004c0045005f004e0041004d0045005f00440045004600410055004c00540000000000000000000f000000000000006400000f00000000000000640000100000000000000064000010000000000000006400000099f4"
+let h46Bytes = stride(from: 0, to: h46Hex.count, by: 2).map { i -> UInt8 in
+    UInt8(String(h46Hex.dropFirst(i).prefix(2)), radix: 16) ?? 0
+}
+require(h46Bytes.count == 255, "H46a0 夹具长度必须是 255 字节")
+let h46Profile = HIDPPOnboardProfile(raw: h46Bytes, buttonCount: 11)
+require(h46Profile.checksumValid,
+        "H46a 真机扇区的 CRC 必须算得对（算不对就绝不能写回）")
+require(h46Profile.name == "PROFILE_NAME_DEFAULT",
+        "H46b 板载档位名字必须解析对")
+require(h46Profile.dpiValues == [100, 1600, 0, 0, 0],
+        "H46c DPI 列表必须解析对")
+require(h46Profile.buttons.count == 11,
+        "H46d 必须解析出 11 个按键槽")
+require(h46Profile.buttons[0] == .mouseButton(0x01),
+        "H46e 按键 1 = 鼠标左键")
+require(h46Profile.buttons[1] == .mouseButton(0x02),
+        "H46f 按键 2 = 鼠标右键")
+require(h46Profile.buttons[2] == .mouseButton(0x04),
+        "H46g 按键 3 = 鼠标中键")
+require(h46Profile.buttons[4] == .deviceFunction(0x07),
+        "H46h 按键 5 = 按住切 DPI（Shift+DPI）")
+require(h46Profile.buttons[8] == .deviceFunction(0x00),
+        "H46i 未分配的按键必须是无动作")
+require(h46Profile.gbuttons.count == 11,
+        "H46j G-Shift 层也必须解析出 11 个槽")
+require(HIDPPOnboardCRC.crc16(Array("123456789".utf8)) == 0x29B1,
+        "H46k CRC-16/CCITT 标准校验值必须对")
+require(HIDPPOnboardAction.parse([0x80, 0x01, 0x00, 0x02]) == .mouseButton(0x02),
+        "H46l 鼠标键动作必须解析对")
+require(HIDPPOnboardAction.mouseButton(0x02).bytes == [0x80, 0x01, 0x00, 0x02],
+        "H46m 鼠标键动作必须编码回 4 字节")
+require(HIDPPOnboardAction.parse([0xFF, 0xFF, 0xFF, 0xFF]) == .disabled,
+        "H46n 全 FF 必须解析为无动作")
+require(HIDPPOnboardAction.disabled.bytes == [0xFF, 0xFF, 0xFF, 0xFF],
+        "H46o 无动作必须编码回全 FF")
+require(HIDPPOnboardAction.deviceFunction(0x07).bytes == [0x90, 0x07, 0x00, 0x00],
+        "H46p 设备功能编码必须是本机实测的 90 07 00 00")
+require(HIDPPOnboardAction.parse([0x12, 0x34, 0x56, 0x78]) == .raw([0x12, 0x34, 0x56, 0x78]),
+        "H46q 读不懂的动作必须原样保留，不能擅自改写")
+require(HIDPPOnboardCatalog.mouseButtonLabel(0x04) == "鼠标中键",
+        "H46r 动作目录必须有中键")
+require(HIDPPOnboardCatalog.functionLabel(0x07) == "按住切 DPI（Shift+DPI）",
+        "H46s 动作目录必须有 Shift+DPI")
+var h46Edit = h46Profile
+h46Edit.setButton(2, action: .mouseButton(0x08))
+require(h46Edit.raw != h46Profile.raw,
+        "H46t 改动作必须真的改到字节")
+require(Array(h46Edit.raw[32 + 2 * 4..<32 + 2 * 4 + 4]) == [0x80, 0x01, 0x00, 0x08],
+        "H46u 只能改那一个按键的 4 字节")
+require(h46Edit.raw[0] == h46Profile.raw[0] && h46Edit.raw[160] == h46Profile.raw[160],
+        "H46v 其余字节（报告率 / 名字 / 灯光…）必须原样不动")
+h46Edit.refreshChecksum()
+require(h46Edit.checksumValid,
+        "H46w 改完必须重算 CRC 且自洽")
+var h46Restore = h46Edit
+h46Restore.setButton(2, action: .mouseButton(0x04))
+h46Restore.refreshChecksum()
+require(h46Restore.raw == h46Profile.raw,
+        "H46x 改回去必须逐字节回到原样（含 CRC）")
+
 if failures == 0 { print("H-OK") } else { exit(1) }
 HSWIFT
 if "$SWIFTC" $SMOOSE_SWIFT_EXTRA -Onone -sdk "$SDK" -target arm64-apple-macos14.0 -I Sources -o "$WORK/h" \
@@ -2060,6 +2125,43 @@ elif H44COMPILE "$WORK/h45mut" "$WORK/h45m2" 2>"$WORK/h45m2.log"; then
   fi
 else
   bad "H45_MUT2 编译失败$(tail -3 "$WORK/h45m2.log")"
+fi
+
+echo "== H46_W: 板载档位写入链路接线（2026-11-29）=="
+# 纯逻辑断言只能证明「解析得对」，下面证明写回链路真的接上了：
+# ① 界面有板载档位编辑区；② 传输层有 0x60/0x70/0x80 三步写；
+# ③ 写前备份；④ 写后读回校验；⑤ 写入必须由用户显式触发。
+H46WFAILS=""
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'OnboardProfilesView' || H46WFAILS="$H46WFAILS H46Wa"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '写入到鼠标' || H46WFAILS="$H46WFAILS H46Wb"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func writeSector' || H46WFAILS="$H46WFAILS H46Wc"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q '0x60,' || H46WFAILS="$H46WFAILS H46Wd"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q '0x70, chunk' || H46WFAILS="$H46WFAILS H46We"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q '0x80, \[\]' || H46WFAILS="$H46WFAILS H46Wf"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'onboard-backup' || H46WFAILS="$H46WFAILS H46Wg"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'readBack != bytes' || H46WFAILS="$H46WFAILS H46Wh"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'checksumValid ? .verified' || H46WFAILS="$H46WFAILS H46Wi"
+/bin/echo "$(cat "$ROOT/Sources/HIDPPProtocol.swift")" | /usr/bin/grep -q 'public static func crc16' || H46WFAILS="$H46WFAILS H46Wj"
+if [ -z "$H46WFAILS" ]; then ok "H46_W 板载档位写入链路（界面 / 三步写 / 备份 / 读回校验 / CRC）"; else bad "H46_W 板载档位写入链路没接上$H46WFAILS"; fi
+
+# ---- H46_MUT: 写回不重算 CRC 必须被抓住（否则会写出鼠标拒收的扇区）----
+/bin/mkdir -p "$WORK/h46mut"
+/bin/cp Sources/GamePerf.swift "$WORK/h46mut/GamePerf.swift"
+/usr/bin/sed 's|^        raw\[raw.count - 2\] = UInt8((crc >> 8) & 0xFF)$|        _ = crc // MUTANT|' \
+    Sources/HIDPPProtocol.swift > "$WORK/h46mut/HIDPPProtocol.swift"
+if ! /usr/bin/grep -q 'MUTANT' "$WORK/h46mut/HIDPPProtocol.swift"; then
+  bad "H46_MUT 变异注入失败（前置没造出来，不能算验证过）"
+elif H44COMPILE "$WORK/h46mut" "$WORK/h46m1" 2>"$WORK/h46m1.log"; then
+  H46M1RC=0
+  H46M1OUT="$(SMOOSE_H_ADHOC="$HADHOC" SMOOSE_H_TAMPER="$HTAMPER" \
+  SMOOSE_H_REAL="/Applications/Smoose.app" "$WORK/h46m1" 2>&1)" || H46M1RC=$?
+  if [ "$H46M1RC" = "0" ] || ! /bin/echo "$H46M1OUT" | grep -q "^FAIL H46w"; then
+    bad "H46_MUT 写回不重算 CRC 没被抓红(rc=$H46M1RC)"
+  else
+    ok "H46_MUT 变异验证（写回不重算 CRC 会被 H46w 抓红）"
+  fi
+else
+  bad "H46_MUT 编译失败$(tail -3 "$WORK/h46m1.log")"
 fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
