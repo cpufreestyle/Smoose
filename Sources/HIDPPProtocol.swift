@@ -371,6 +371,17 @@ public enum HIDPPOnboardAction: Equatable {
         case .raw: return false
         }
     }
+
+    /// 这个动作是不是「滚轮倾斜」（设备功能 0x01 左倾 / 0x02 右倾）。
+    ///
+    /// ⚠️ 真机实测（G502 X，2026-11-30）：**倾斜这两格不接受自定义动作**——
+    /// 把宏引用写进去，读回正常，但拨滚轮没有任何反应，横向滚动也没了
+    /// （固件对倾斜走的是「设备功能」那条路，不查档位里的动作槽）。
+    /// 所以界面给倾斜槽选动作时要提示，而不是让用户白忙一场。
+    public var isTiltFunction: Bool {
+        if case .deviceFunction(let code) = self { return code == 0x01 || code == 0x02 }
+        return false
+    }
 }
 
 /// 板载动作的可选目录（界面上给用户挑的那些）。
@@ -399,6 +410,26 @@ public enum HIDPPOnboardCatalog {
     /// 修饰键位（与 Solaar 的 KEYMOD 一致）：Ctrl 0x01 / Shift 0x02 / Alt 0x04 / GUI 0x08。
     /// 键码是 HID 键盘用法码（a=0x04 … z=0x1d）。
     public static let shortcuts: [(label: String, modifiers: UInt8, key: UInt8)] = [
+        ("复制（Ctrl+C）", 0x01, 0x06),
+        ("粘贴（Ctrl+V）", 0x01, 0x19),
+        ("剪切（Ctrl+X）", 0x01, 0x1B),
+        ("全选（Ctrl+A）", 0x01, 0x04),
+        ("撤销（Ctrl+Z）", 0x01, 0x1D),
+        ("重做（Ctrl+Shift+Z）", 0x03, 0x1D),
+        ("查找（Ctrl+F）", 0x01, 0x09),
+        ("打印（Ctrl+P）", 0x01, 0x13),
+        ("保存（Ctrl+S）", 0x01, 0x16),
+    ]
+
+    /// **板载宏型**的系统快捷键（2026-11-30 第五十六轮，真机验证可执行）。
+    ///
+    /// 与上面的 `shortcuts`（直设 `80 02`）的区别，这是本机**实测能按下就生效**的那种：
+    /// 直设快捷键写得进、读得回，但 G502 X 固件不执行（按了没反应）；
+    /// 做成宏（按下 + 松开）固件**会执行**，Ctrl 修饰键也生效
+    /// （中键绑打字宏、Ctrl+C 宏绑 DPI-shift 键，用户实测都能用）。
+    ///
+    /// 修饰键位：Ctrl 0x01 / Shift 0x02 / Alt 0x04 / GUI 0x08（与 Solaar 的 KEYMOD 一致）。
+    public static let macroShortcuts: [(label: String, modifiers: UInt8, key: UInt8)] = [
         ("复制（Ctrl+C）", 0x01, 0x06),
         ("粘贴（Ctrl+V）", 0x01, 0x19),
         ("剪切（Ctrl+X）", 0x01, 0x1B),
@@ -570,6 +601,24 @@ public struct HIDPPOnboardProfile: Equatable {
     }
 }
 
+/// 判断一个读回来的扇区是否**可信**（纯逻辑）。
+///
+/// 为什么需要：HID++ 通道是**非独占**打开的，G HUB / Logi Options+ 同时在读同一个接口时，
+/// 我们的会话会收到**对方的响应**（IOKit 把报告发给该设备的所有 client）。
+/// 实测：G HUB 运行期间读同一扇区，字节会在两个值之间来回跳 —— 那是串扰，不是设备变了。
+///
+/// 规则：
+/// · 空扇区（255 字节全 0xFF，宏区的出厂状态）→ 可信；
+/// · 其余必须 CRC 自洽 → 可信；
+/// · 其它 → **不可信**（宁可读不到，也不拿脏数据去显示或写回）。
+public enum HIDPPOnboardSectorTrust {
+    public static func isPlausible(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == HIDPPOnboardProfile.sectorSize else { return false }
+        if bytes.allSatisfy({ $0 == 0xFF }) { return true }
+        return HIDPPOnboardProfile(raw: bytes, buttonCount: 1).checksumValid
+    }
+}
+
 /// CRC-16/CCITT（init 0xFFFF、poly 0x1021、不反转、结果大端）。
 /// 本机实测：设备扇区末尾两字节存的值与本算法算出来的一致（0x99f4）。
 public enum HIDPPOnboardCRC {
@@ -717,9 +766,18 @@ public struct HIDPPOnboardMacro: Equatable {
             var modifiers: UInt8 = 0
             var body = ch
             if ch == "^" {
-                // ^ 后面的字符带 Ctrl
-                modifiers = 0x01
+                // ^ 后面的字符带 Ctrl；再跟 + / ! / $ 可以叠加 Shift / Alt / GUI（macOS = Command）
+                modifiers |= 0x01
                 i += 1
+                while i < chars.count {
+                    switch chars[i] {
+                    case "+": modifiers |= 0x02
+                    case "!": modifiers |= 0x04
+                    case "$": modifiers |= 0x08
+                    default: break
+                    }
+                    if chars[i] == "+" || chars[i] == "!" || chars[i] == "$" { i += 1 } else { break }
+                }
                 guard i < chars.count else { break }
                 body = chars[i]
             }
@@ -764,5 +822,50 @@ public struct HIDPPOnboardMacro: Equatable {
         case "\n": return 0x28
         default: return nil
         }
+    }
+
+    /// 一个「系统快捷键」宏（例如 Ctrl+C）。
+    ///
+    /// ⚠️ 为什么快捷键要做成**宏**而不是直设 `80 02`：
+    /// 真机实测（G502 X，2026-11-30）——`80 02 <修饰键> <键码>` 这种直设快捷键
+    /// **写得进、读得回、按了没反应**（固件不走这条路）；
+    /// 但做成宏（按下 + 松开两个动作）固件**会执行**，Ctrl 修饰键也生效。
+    public static func shortcut(modifiers: UInt8, key: UInt8) -> HIDPPOnboardMacro {
+        HIDPPOnboardMacro(items: [
+            .keyDown(modifiers: modifiers, key: key),
+            .keyUp(modifiers: modifiers, key: key),
+        ])
+    }
+}
+
+/// 板载宏扇区的分配（纯逻辑，可离线断言）。
+///
+/// 宏区只有 6..15 共 10 个扇区，是**全设备共享**的（不属于某一个档位），
+/// 所以：内容相同的宏要**复用**同一个扇区，否则改几个键就把扇区用光了。
+public enum HIDPPOnboardMacroAllocator {
+    /// 给一个宏挑扇区。
+    /// - Parameters:
+    ///   - macro: 要写进去的宏。
+    ///   - deviceMacros: 设备上已知内容的宏扇区（扇区号 → 宏）。
+    ///   - pendingMacros: 本次编辑已经安排好内容的宏扇区（扇区号 → 宏）。
+    ///   - usedSectors: 被各档位按键引用着的扇区（不能乱占用，否则会把别人的宏顶掉）。
+    /// - Returns: 可用的扇区号；没有空位时返回 nil。
+    public static func allocate(macro: HIDPPOnboardMacro,
+                                deviceMacros: [Int: HIDPPOnboardMacro],
+                                pendingMacros: [Int: HIDPPOnboardMacro],
+                                usedSectors: Set<Int>,
+                                range: ClosedRange<Int> = 6...15) -> Int? {
+        // 1) 内容完全一样 → 复用（本次已安排的也算：内容一样就写同样的东西，无所谓）
+        for sector in range {
+            let content = pendingMacros[sector] ?? deviceMacros[sector]
+            if let content, content == macro { return sector }
+        }
+        // 2) 否则取最小空闲扇区（本次已安排的不动，被别的档位引用的也不动）
+        for sector in range {
+            if pendingMacros[sector] != nil { continue }
+            if usedSectors.contains(sector) { continue }
+            return sector
+        }
+        return nil
     }
 }

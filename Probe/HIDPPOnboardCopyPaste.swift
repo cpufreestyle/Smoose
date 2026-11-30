@@ -13,6 +13,8 @@ import Foundation
 //         ./probe --restore  还原中键/DPI-shift/左倾/右倾 回出厂
 
 let restore = CommandLine.arguments.contains("--restore")
+let buttons = CommandLine.arguments.contains("--buttons")
+let final = CommandLine.arguments.contains("--final")
 let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("app.smoose.macos/onboard-backup", isDirectory: true)
 let copySector = 7   // Ctrl+C 宏所在宏扇区
@@ -47,6 +49,73 @@ if restore {
         print("中键(槽2)=\(p.buttons[2].label)  DPI-shift(槽4)=\(p.buttons[4].label)")
         print("左倾(槽6)=\(p.buttons[6].label)  右倾(槽7)=\(p.buttons[7].label)  CRC有效:\(p.checksumValid)")
     }
+    exit(0)
+}
+
+// ── 最终组合：复制/粘贴放到**已验证能跑宏**的键上，倾斜恢复原生横向滚动 ──
+//
+// 实测结论（本轮）：把宏引用写进**倾斜两槽**（左倾/右倾）后，拨滚轮没有任何反应 ——
+// 倾斜事件在固件里走的是「设备功能（90 01/90 02 = 横向滚动）」这条路，
+// **槽位里放宏引用不会被执行**。而**中键**（打字宏「AB」「135790」都能打出来）与
+// **DPI-shift 键**（Ctrl+C 宏实测可复制）能正常执行宏。
+// 所以：复制 → 中键，粘贴 → DPI-shift 键；倾斜两槽恢复原生横向滚动。
+if buttons {
+    print("── 最终组合：中键=复制宏\(copySector)、DPI-shift=粘贴宏\(pasteSector)，倾斜恢复原生 ──")
+    for (sector, ch) in [(copySector, "c"), (pasteSector, "v")] {
+        let (macro, _) = HIDPPOnboardMacro.fromText("^\(ch)")
+        let mv = HIDPPOnboard.writeMacro(sector: sector, macro: macro) ?? .writeFailed
+        print("  宏扇区 \(sector)（Ctrl+\(ch.uppercased())）：\(mv.reason)")
+    }
+    var e = HIDPPOnboardProfile(raw: live, buttonCount: 11)
+    e.setButton(2, action: .executeMacro(sector: UInt16(copySector), address: 0))  // 中键 = 复制
+    e.setButton(4, action: .executeMacro(sector: UInt16(pasteSector), address: 0)) // DPI-shift = 粘贴
+    e.setButton(6, action: HIDPPOnboardAction.parse(Array(gslotBytes(live, 6))))    // 左倾 → 原生
+    e.setButton(7, action: HIDPPOnboardAction.parse(Array(gslotBytes(live, 7))))    // 右倾 → 原生
+    e.refreshChecksum()
+    let v = HIDPPOnboard.writeProfile(sector: 1, profile: e) ?? .writeFailed
+    print("  写档位 1：\(v.reason)")
+    if let now = HIDPPOnboard.readProfileBytes(sector: 1) {
+        let p = HIDPPOnboardProfile(raw: now, buttonCount: 11)
+        print("  与提交逐字节一致：\(Array(now) == e.raw)  CRC有效：\(p.checksumValid)")
+        for i in [2, 4, 6, 7] {
+            print("  槽\(i) = \(hex(slotBytes(now, i)))  →  \(p.buttons[i].label)")
+        }
+    }
+    print("  请测：选中文字 →【按中键】=复制；【按 DPI-shift 键】=粘贴。")
+    exit(0)
+}
+
+// ── 最终组合（实测后定案）：倾斜恢复原生横向滚动，复制/粘贴放后退键与前进键 ──
+//
+// 实测两条硬事实（2026-11-30）：
+// ① **倾斜两槽（左倾/右倾）不吃任何自定义动作** —— 直设快捷键没反应、宏引用也没反应，
+//    只把横向滚动弄丢（固件对倾斜走「设备功能 90 01/90 02」那条路，不查档位动作槽）。
+// ② **中键、DPI-shift 键、后退键、前进键都能正常执行板载宏**
+//    （中键打字宏「AB」「135790」都打出来过；DPI-shift 的 Ctrl+C 宏用户实测能复制）。
+// 所以：左倾/右倾回原生，复制→后退键、粘贴→前进键（两个侧键，最顺手的组合）。
+if final {
+    print("── 最终组合：后退键=复制宏\(copySector)、前进键=粘贴宏\(pasteSector)，倾斜恢复原生横向滚动 ──")
+    for (sector, ch) in [(copySector, "c"), (pasteSector, "v")] {
+        let (macro, _) = HIDPPOnboardMacro.fromText("^\(ch)")
+        let mv = HIDPPOnboard.writeMacro(sector: sector, macro: macro) ?? .writeFailed
+        print("  宏扇区 \(sector)（Ctrl+\(ch.uppercased())）：\(mv.reason)")
+    }
+    var e = HIDPPOnboardProfile(raw: live, buttonCount: 11)
+    e.setButton(3, action: .executeMacro(sector: UInt16(copySector), address: 0))  // 后退键 = 复制
+    e.setButton(5, action: .executeMacro(sector: UInt16(pasteSector), address: 0)) // 前进键 = 粘贴
+    e.setButton(6, action: HIDPPOnboardAction.parse(Array(gslotBytes(live, 6))))    // 左倾 → 原生
+    e.setButton(7, action: HIDPPOnboardAction.parse(Array(gslotBytes(live, 7))))    // 右倾 → 原生
+    e.refreshChecksum()
+    let v = HIDPPOnboard.writeProfile(sector: 1, profile: e) ?? .writeFailed
+    print("  写档位 1：\(v.reason)")
+    if let now = HIDPPOnboard.readProfileBytes(sector: 1) {
+        let p = HIDPPOnboardProfile(raw: now, buttonCount: 11)
+        print("  与提交逐字节一致：\(Array(now) == e.raw)  CRC有效：\(p.checksumValid)")
+        for i in [2, 3, 4, 5, 6, 7] {
+            print("  槽\(i) = \(hex(slotBytes(now, i)))  →  \(p.buttons[i].label)")
+        }
+    }
+    print("  请测：选中文字 →【按后退键】=复制 → 到别处【按前进键】=直接粘贴。")
     exit(0)
 }
 

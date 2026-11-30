@@ -1986,6 +1986,64 @@ require(HIDPPOnboardAction.parse([0x80, 0x02, 0x03, 0x1D])
 require(HIDPPOnboardAction.modifierKey(modifiers: 0x01, key: 0x1D).label.contains("Z"),
         "H52g 快捷键动作要能显示成可读的文案")
 
+
+// ---- H53 扇区可信性校验（防串扰，2026-11-30 第五十五轮）----
+// 实测：G HUB / Logi Options+ 同时读同一个非独占 HID++ 通道时，我们的会话会收到
+// 对方的响应 —— 读回来的字节在两个值之间来回跳。那是串扰，不是设备变了。
+// 所以读到的扇区必须「CRC 自洽或是空扇区」才采信。
+require(HIDPPOnboardSectorTrust.isPlausible(h46Bytes),
+        "H53a 真机扇区（CRC 自洽）必须判为可信")
+var h53Dirty = h46Bytes
+h53Dirty[40] = h53Dirty[40] ^ 0xFF
+require(!HIDPPOnboardSectorTrust.isPlausible(h53Dirty),
+        "H53b 被改了一个字节的扇区（CRC 不对）必须判为不可信")
+require(HIDPPOnboardSectorTrust.isPlausible([UInt8](repeating: 0xFF, count: 255)),
+        "H53c 空扇区（255×FF，出厂状态）必须判为可信")
+require(!HIDPPOnboardSectorTrust.isPlausible([UInt8](repeating: 0xFF, count: 100)),
+        "H53d 长度不对的扇区必须判为不可信")
+
+// ---- H56 板载宏型系统快捷键（2026-11-30 第五十六轮）----
+// 真机结论（本轮实测）：直设的键盘快捷键（80 02）固件**不执行**（写得进、读得回、按了没反应）；
+// 做成**宏**固件会执行，Ctrl 修饰键也生效。所以「复制/粘贴」在板载上必须走宏这条路。
+require(HIDPPOnboardCatalog.macroShortcuts.contains { $0.label.hasPrefix("复制") },
+        "H56a 板载宏快捷键目录必须有「复制」")
+require(HIDPPOnboardCatalog.macroShortcuts.contains { $0.label.hasPrefix("粘贴") },
+        "H56b 板载宏快捷键目录必须有「粘贴」")
+let h56Copy = HIDPPOnboardCatalog.macroShortcuts.first { $0.label.hasPrefix("复制") }!
+let h56Macro = HIDPPOnboardMacro.shortcut(modifiers: h56Copy.modifiers, key: h56Copy.key)
+require(h56Macro.items == [.keyDown(modifiers: 0x01, key: 0x06), .keyUp(modifiers: 0x01, key: 0x06)],
+        "H56c 复制宏必须是「按下 Ctrl+C → 松开 Ctrl+C」")
+require(Array(h56Macro.encoded().prefix(6)) == [0x43, 0x01, 0x06, 0x44, 0x01, 0x06],
+        "H56d 复制宏必须编码成 43 01 06 44 01 06")
+let h56FromText = HIDPPOnboardMacro.fromText("^c")
+require(h56FromText.macro == h56Macro, "H56e 文本 ^c 必须等于「复制」宏（输入框与菜单两条路要一致）")
+require(h56FromText.skipped.isEmpty, "H56f ^c 不能有被跳过的字符")
+let h56Shift = HIDPPOnboardMacro.fromText("^+z")
+require(h56Shift.macro.items.first == .keyDown(modifiers: 0x03, key: 0x1D),
+        "H56g ^+z 必须是 Ctrl+Shift+Z（重做）")
+// 分配器：内容相同必须复用（宏区只有 6..15 共 10 个扇区，且全设备共享）
+require(HIDPPOnboardMacroAllocator.allocate(macro: h56Macro, deviceMacros: [7: h56Macro],
+                                             pendingMacros: [:], usedSectors: []) == 7,
+        "H56h 内容相同的宏必须复用已有扇区")
+require(HIDPPOnboardMacroAllocator.allocate(macro: h56Macro, deviceMacros: [:],
+                                             pendingMacros: [:], usedSectors: [6, 7]) == 8,
+        "H56i 没有相同内容时要挑空闲扇区")
+require(HIDPPOnboardMacroAllocator.allocate(macro: h56Macro, deviceMacros: [:],
+                                             pendingMacros: [:], usedSectors: Set(6...15)) == nil,
+        "H56j 宏区占满时必须返回 nil（不能覆盖别人的宏）")
+require(HIDPPOnboardMacroAllocator.allocate(macro: h56Macro, deviceMacros: [:],
+                                             pendingMacros: [6: h56Macro], usedSectors: [6]) == 6,
+        "H56k 本次已安排好、内容相同的扇区必须复用（不能一个动作占一个扇区）")
+let h56Other = HIDPPOnboardMacro.shortcut(modifiers: 0x01, key: 0x19)
+require(HIDPPOnboardMacroAllocator.allocate(macro: h56Other, deviceMacros: [:],
+                                             pendingMacros: [6: h56Macro], usedSectors: [6]) == 7,
+        "H56l 内容不同的宏不能挤掉本次已安排的扇区")
+// 倾斜槽识别（实测：倾斜两格不接受任何自定义动作）
+require(HIDPPOnboardAction.deviceFunction(0x01).isTiltFunction, "H56m 左倾必须被识别成倾斜")
+require(HIDPPOnboardAction.deviceFunction(0x02).isTiltFunction, "H56n 右倾必须被识别成倾斜")
+require(!HIDPPOnboardAction.deviceFunction(0x07).isTiltFunction, "H56o Shift+DPI 不是倾斜")
+require(!HIDPPOnboardAction.mouseButton(0x04).isTiltFunction, "H56p 鼠标中键不是倾斜")
+
 if failures == 0 { print("H-OK") } else { exit(1) }
 HSWIFT
 if "$SWIFTC" $SMOOSE_SWIFT_EXTRA -Onone -sdk "$SDK" -target arm64-apple-macos14.0 -I Sources -o "$WORK/h" \
@@ -2262,7 +2320,7 @@ H47WFAILS=""
 /bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '使用上面输入的宏' || H47WFAILS="$H47WFAILS H47Wb"
 /bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func assignMacro' || H47WFAILS="$H47WFAILS H47Wc"
 /bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func writeMacro' || H47WFAILS="$H47WFAILS H47Wd"
-/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'writeMacro(sector: macro.sector' || H47WFAILS="$H47WFAILS H47We"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'writeMacro(sector: macroSector' || H47WFAILS="$H47WFAILS H47We"
 /bin/echo "$(cat "$ROOT/Sources/HIDPPProtocol.swift")" | /usr/bin/grep -q 'public static func fromText' || H47WFAILS="$H47WFAILS H47Wf"
 if [ -z "$H47WFAILS" ]; then ok "H47_W 板载宏接线（输入框 / 菜单 / 解析 / 写宏扇区）"; else bad "H47_W 板载宏没接上$H47WFAILS"; fi
 
@@ -2305,10 +2363,28 @@ if [ -z "$H50WFAILS" ]; then ok "H50_W 精简与资源释放（枚举统一 / �
 
 echo "== H52_W: 快捷键动作接线（2026-11-30 第五十三轮）=="
 H52WFAILS=""
-/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '快捷键…' || H52WFAILS="$H52WFAILS H52Wa"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '快捷键（板载宏）…' || H52WFAILS="$H52WFAILS H52Wa"
 /bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'HIDPPOnboardCatalog.shortcuts' || H52WFAILS="$H52WFAILS H52Wb"
 /bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'modifierKey(modifiers: sc.modifiers' || H52WFAILS="$H52WFAILS H52Wc"
 if [ -z "$H52WFAILS" ]; then ok "H52_W 快捷键动作（菜单子项 / 目录 / 赋值）"; else bad "H52_W 快捷键动作没接上$H52WFAILS"; fi
+
+echo "== H56_W: 板载宏型快捷键接线（2026-11-30 第五十六轮）=="
+# ① 「快捷键（板载宏）」菜单项必须真的调 assignShortcut（不是只写个目录就完事）；
+# ② 待写入的宏必须是**字典**：以前是单个 pendingMacro，挂第二个宏会把第一个顶掉
+#    → 第一个宏永远不会被写进设备（真 bug，2026-11-30 修）；
+# ③ 写盘时宏扇区要先写、且要备份；
+# ④ 倾斜槽要拦下来（实测不接受自定义动作）。
+H56WFAILS=""
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'HIDPPOnboardCatalog.macroShortcuts' || H56WFAILS="$H56WFAILS H56Wa"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'model.assignShortcut(toButton:' || H56WFAILS="$H56WFAILS H56Wb"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'func assignShortcut' || H56WFAILS="$H56WFAILS H56Wc"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'private var pendingMacros: \[Int: HIDPPOnboardMacro\]' || H56WFAILS="$H56WFAILS H56Wd"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'pendingMacro =' && H56WFAILS="$H56WFAILS H56We(单个 pendingMacro 会吞掉前一个宏)"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'HIDPPOnboardMacroAllocator.allocate' || H56WFAILS="$H56WFAILS H56Wf"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'isTiltFunction' || H56WFAILS="$H56WFAILS H56Wg"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'backupMacro(sector:' || H56WFAILS="$H56WFAILS H56Wh"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'for (macroSector, macro) in macros' || H56WFAILS="$H56WFAILS H56Wi"
+if [ -z "$H56WFAILS" ]; then ok "H56_W 板载宏型快捷键（菜单 / 分配器 / 多宏写盘 / 倾斜拦截 / 宏备份）"; else bad "H56_W 板载宏型快捷键没接上$H56WFAILS"; fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
 # 背景（用户 2026-11-06 反馈「鼠标静置后再动起步发黏、慢慢恢复正常」）：

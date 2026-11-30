@@ -1089,6 +1089,10 @@ enum HIDPPOnboard {
                                               timeout: 0.5) else { return nil }
         let body = Array(chunk.dropFirst(4))
         bytes += body.dropFirst(16 + offset - size)
+        // 读回来的内容必须通过可信性校验（CRC 自洽或是空扇区）才返回：
+        // 非独占通道会被 G HUB / Logi Options+ 的并发读取串扰，
+        // 拿脏数据去显示、或写回鼠标都是事故（第四十七轮实测踩到）。
+        guard HIDPPOnboardSectorTrust.isPlausible(bytes) else { return nil }
         return bytes
     }
 
@@ -1213,6 +1217,9 @@ final class OnboardProfilesModel: ObservableObject {
                     self.selectedSector = first.sector
                 }
                 self.refreshDraft()
+                // 把「被档位引用到的宏扇区」内容读进缓存：分配新宏时能复用内容相同的那个
+                // （宏区只有 10 个扇区且全设备共享，不能一个动作占一个）。
+                self.refreshKnownMacros()
                 // 重新读取 = 放弃未写入的改动，待写入计数必须跟着归零
                 // （以前这里不重算，「重新读取板载档位」之后橙色提示还挂着 —— 2026-11-30 真机复现）。
                 self.refreshPending()
@@ -1265,8 +1272,14 @@ final class OnboardProfilesModel: ObservableObject {
 
     /// 用户输入的宏内容（例如 "135790"）。
     @Published var macroText: String = ""
-    /// 待写入的宏（写盘用）：扇区号 + 宏内容。
-    private var pendingMacro: (sector: Int, macro: HIDPPOnboardMacro)?
+    /// 待写入的宏（写盘用）：扇区号 → 宏内容。
+    ///
+    /// 2026-11-30 修正：这里以前是**单个**（`pendingMacro`），
+    /// 于是「给两个按键分别挂宏」时第二个会把第一个顶掉 —— 第一个宏**永远不会被写进设备**。
+    private var pendingMacros: [Int: HIDPPOnboardMacro] = [:]
+    /// 已知内容的宏扇区（扇区号 → 宏）：从设备读过的 + 本次改过的。
+    /// 分配扇区时用它**复用**内容相同的宏（宏区只有 6..15 共 10 个，是全设备共享的）。
+    private var knownMacros: [Int: HIDPPOnboardMacro] = [:]
     /// 上一次解析宏的结果（用于界面提示认不出的字符）。
     /// setter 公开：视图层的剪贴板按钮也要写它。
     @Published var macroNote: String = ""
@@ -1290,21 +1303,42 @@ final class OnboardProfilesModel: ObservableObject {
             note += "（跳过认不出的字符：\(String(parsed.skipped))）"
         }
         macroNote = note
-        guard let sector = freeMacroSector() else {
+        return assign(macro: parsed.macro, toButton: index, note: note)
+    }
+
+    /// 把一个**板载宏型系统快捷键**（复制 / 粘贴 / 剪切 …）挂到某个按键上。
+    ///
+    /// 为什么不用直设快捷键（`80 02`）：真机实测（G502 X）直设的那条路**固件不执行**
+    /// （写得进、读得回、按了没反应）；做成宏固件才执行。
+    @discardableResult
+    func assignShortcut(toButton index: Int, modifiers: UInt8, key: UInt8, label: String) -> Bool {
+        let macro = HIDPPOnboardMacro.shortcut(modifiers: modifiers, key: key)
+        return assign(macro: macro, toButton: index, note: "快捷键：\(label)")
+    }
+
+    /// 把一个宏挂到某个按键：分配（或复用）宏扇区 → 记录待写入 → 改底稿。
+    private func assign(macro: HIDPPOnboardMacro, toButton index: Int, note: String) -> Bool {
+        // 倾斜（左/右拨滚轮）这两格实测**不接受自定义动作**：
+        // 改了不会生效，只会把横向滚动弄丢 —— 直接拦下来，别让用户白忙。
+        if let current = action(forButton: index), current.isTiltFunction {
+            macroNote = "这一格是滚轮倾斜（左/右拨），实测不支持自定义动作 —— 改了只会丢掉横向滚动"
+            return false
+        }
+        guard let sector = allocateMacroSector(for: macro) else {
             macroNote = "宏区（扇区 6–15）已被现有宏占满，没有空位了"
             return false
         }
-        pendingMacro = (sector: sector, macro: parsed.macro)
+        pendingMacros[sector] = macro
+        knownMacros[sector] = macro
         setAction(.executeMacro(sector: UInt16(sector), address: 0), forButton: index)
-        macroNote += " → 已挂到扇区 \(sector)"
+        macroNote = note + " → 已挂到扇区 \(sector)（写盘时连宏一起写进鼠标）"
         return true
     }
 
-    /// 找一个没被现有按键占用的宏扇区（6..15）。
-    private func freeMacroSector() -> Int? {
+    /// 给一个宏挑扇区：内容相同就复用，否则找空闲的（纯逻辑在 HIDPPOnboardMacroAllocator）。
+    private func allocateMacroSector(for macro: HIDPPOnboardMacro) -> Int? {
         var used = Set<Int>()
-        let profiles = overview?.profiles ?? []
-        for profile in profiles {
+        for profile in overview?.profiles ?? [] {
             for action in profile.buttons + profile.gbuttons {
                 if case .macro(_, let sector, _) = action { used.insert(Int(sector)) }
             }
@@ -1314,8 +1348,10 @@ final class OnboardProfilesModel: ObservableObject {
                 if case .macro(_, let sector, _) = action { used.insert(Int(sector)) }
             }
         }
-        for sector in 6...15 where !used.contains(sector) { return sector }
-        return nil
+        return HIDPPOnboardMacroAllocator.allocate(macro: macro,
+                                                   deviceMacros: knownMacros,
+                                                   pendingMacros: pendingMacros,
+                                                   usedSectors: used)
     }
 
     /// 改一个按键的动作（只改底稿，不写硬件）。
@@ -1358,6 +1394,26 @@ final class OnboardProfilesModel: ObservableObject {
         }
     }
 
+    /// 读出「被档位引用到的宏扇区」内容（用于复用 + 界面显示）。
+    private func refreshKnownMacros() {
+        var referenced = Set<Int>()
+        for profile in overview?.profiles ?? [] {
+            for action in profile.buttons + profile.gbuttons {
+                if case .macro(_, let sector, _) = action { referenced.insert(Int(sector)) }
+            }
+        }
+        if let draft {
+            for action in draft.buttons + draft.gbuttons {
+                if case .macro(_, let sector, _) = action { referenced.insert(Int(sector)) }
+            }
+        }
+        for sector in referenced {
+            if knownMacros[sector] != nil { continue }
+            guard let raw = HIDPPOnboard.readProfileBytes(sector: sector) else { continue }
+            if let macro = HIDPPOnboardMacro.decode(raw) { knownMacros[sector] = macro }
+        }
+    }
+
     /// 某个档位有没有备份文件（写过一次才有）。
     func hasBackup(sector: Int) -> Bool {
         FileManager.default.fileExists(atPath: backupURL(sector: sector).path)
@@ -1386,7 +1442,7 @@ final class OnboardProfilesModel: ObservableObject {
                     self.drafts[sector] = HIDPPOnboardProfile(raw: readBack, buttonCount: count)
                     self.draft = self.drafts[sector]
                     self.originals[sector] = readBack
-                    self.pendingMacro = nil
+                    self.pendingMacros.removeAll()
                     self.pendingChangeCount = 0
                 }
             }
@@ -1409,16 +1465,20 @@ final class OnboardProfilesModel: ObservableObject {
         let sector = selectedSector
         busy = true
         statusText = "正在写入档位 \(sector)…"
-        let macro = pendingMacro
+        let macros = pendingMacros
         DispatchQueue.global(qos: .userInitiated).async {
             self.backup(sector: sector, bytes: value.raw)
-            // 宏扇区要先写好（它是独立的扇区），再写引用它的档位扇区。
-            if let macro {
-                let macroVerdict = HIDPPOnboard.writeMacro(sector: macro.sector, macro: macro.macro) ?? .writeFailed
+            // 宏扇区要先写好（它们是独立扇区），再写引用它们的档位扇区。
+            for (macroSector, macro) in macros.sorted(by: { $0.key < $1.key }) {
+                // 写宏之前先把该扇区原始内容备份（纪律：写硬件前必须留退路）
+                if let old = HIDPPOnboard.readProfileBytes(sector: macroSector) {
+                    self.backupMacro(sector: macroSector, bytes: old)
+                }
+                let macroVerdict = HIDPPOnboard.writeMacro(sector: macroSector, macro: macro) ?? .writeFailed
                 if !macroVerdict.ok {
                     DispatchQueue.main.async {
                         self.busy = false
-                        self.statusText = "写宏失败：\(macroVerdict.reason)"
+                        self.statusText = "写宏失败（扇区 \(macroSector)）：\(macroVerdict.reason)"
                     }
                     return
                 }
@@ -1433,6 +1493,7 @@ final class OnboardProfilesModel: ObservableObject {
                     let count = self.overview?.buttonCount ?? 11
                     self.drafts[sector] = HIDPPOnboardProfile(raw: readBack, buttonCount: count)
                     self.draft = self.drafts[sector]
+                    self.pendingMacros.removeAll()
                 }
             }
         }
@@ -1448,6 +1509,17 @@ final class OnboardProfilesModel: ObservableObject {
             .appendingPathComponent("app.smoose.macos/onboard-backup", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let file = dir.appendingPathComponent("profile-sector-\(sector).bin")
+        if !FileManager.default.fileExists(atPath: file.path) {
+            try? Data(bytes).write(to: file)
+        }
+    }
+
+    /// 备份宏扇区的原始字节（宏扇区也会被覆盖，同样要留退路）。
+    private func backupMacro(sector: Int, bytes: [UInt8]) {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("app.smoose.macos/onboard-backup", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("macro-sector-\(sector).bin")
         if !FileManager.default.fileExists(atPath: file.path) {
             try? Data(bytes).write(to: file)
         }

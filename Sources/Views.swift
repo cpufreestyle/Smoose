@@ -2192,9 +2192,21 @@ struct OnboardProfilesView: View {
                                     }
                                 }
                                 Divider()
-                                // 常用系统快捷键（复制 / 粘贴 / 剪切 …）：
+                                // 系统快捷键（复制 / 粘贴 / 剪切 …）：
                                 // 用户明确要求「让某个按键变成复制/粘贴」，必须一眼能找到。
-                                Menu("快捷键…") {
+                                // **板载宏型**是真机实测按了能生效的那种；
+                                // 「直设」那种（80 02）本机固件不执行，单列一个子菜单并写清楚。
+                                Menu("快捷键（板载宏）…") {
+                                    ForEach(HIDPPOnboardCatalog.macroShortcuts, id: \.label) { sc in
+                                        Button(sc.label) {
+                                            model.assignShortcut(toButton: index,
+                                                                 modifiers: sc.modifiers,
+                                                                 key: sc.key,
+                                                                 label: sc.label)
+                                        }
+                                    }
+                                }
+                                Menu("快捷键（直设，本机固件不执行）…") {
                                     ForEach(HIDPPOnboardCatalog.shortcuts, id: \.label) { sc in
                                         Button(sc.label) {
                                             model.setAction(.modifierKey(modifiers: sc.modifiers, key: sc.key),
@@ -2248,9 +2260,8 @@ struct OnboardProfilesView: View {
                      + "「无动作」之外的读不懂的动作会原样保留，不会被改写。"
                      + "⚠️ 鼠标可能把板载配置缓存在闪存里：写完如果按了没反应，把鼠标底部的开关拨一下（关机再开机）就会生效。"
                      + "改动只作用于所选档位；改非当前档位要切过去才看得出效果（切换档位本版还没做）。"
-                     + "⚠️ **板载动作能写进去 ≠ 固件会执行**：本机实测（G502 X）把按键设成「复制/粘贴」这类键盘快捷键后，"
-                     + "写进去、读回来都对，但按了**没有任何反应**（倾斜轮的横向滚动反而没了）。"
-                     + "要把鼠标键变成复制/粘贴，请用「按键」页的侧键绑定（需要 Smoose 在运行）。")
+                     + "⚠️ **复制/粘贴要用「快捷键（板载宏）」**：本机实测（G502 X）直设的键盘快捷键固件**不执行**"
+                     + "（写得进、读得回、按了没反应），做成宏才执行；倾斜滚轮（左/右拨）那两格实测**不接受任何自定义动作**。")
                     .font(.system(size: 9))
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
