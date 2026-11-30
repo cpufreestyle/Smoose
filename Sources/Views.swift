@@ -1605,6 +1605,28 @@ struct PointerTab: View {
                     }
                     .disabled(!prefs.pointerSpeedManaged)
                 }
+                Section("滚轮倾斜手势（主机侧）") {
+                    Picker("向左拨滚轮", selection: $prefs.tiltLeftAction) {
+                        ForEach(ButtonAction.allCases) { action in
+                            Text(action.label).tag(action)
+                        }
+                    }
+                    Picker("向右拨滚轮", selection: $prefs.tiltRightAction) {
+                        ForEach(ButtonAction.allCases) { action in
+                            Text(action.label).tag(action)
+                        }
+                    }
+                    Text("这是「左倾 = 复制、右倾 = 粘贴」唯一可行的地方："
+                         + "真机实测（G502 X）**板载档位里的倾斜两格不接受任何自定义动作** —— "
+                         + "直设快捷键没反应、宏引用也没反应（固件对倾斜走的是写死的「横向滚动」那条路，"
+                         + "改它只会把横向滚动弄丢）。所以这里由 Smoose 识别水平滚轮的方向来执行动作。")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("⚠️ 需要 Smoose 在运行；触控板的横向滑动不会被当成倾斜（只认滚轮类设备）；"
+                         + "如果方向和你习惯的相反，把两个下拉框对调即可。")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Section("说明") {
                     Text("速度倍率通过 Event Tap 重写鼠标移动增量实现（现代 macOS 的 HIDPointerResolution 不可写）。拖拽、绘图等按住按键的场景保持系统原速，避免影响选区与拖放精度。")
                         .font(.system(size: 10)).foregroundStyle(.tertiary)

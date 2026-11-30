@@ -15,6 +15,7 @@ import Foundation
 let restore = CommandLine.arguments.contains("--restore")
 let buttons = CommandLine.arguments.contains("--buttons")
 let final = CommandLine.arguments.contains("--final")
+let probe4 = CommandLine.arguments.contains("--probe4")
 let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("app.smoose.macos/onboard-backup", isDirectory: true)
 let copySector = 7   // Ctrl+C 宏所在宏扇区
@@ -116,6 +117,42 @@ if final {
         }
     }
     print("  请测：选中文字 →【按后退键】=复制 → 到别处【按前进键】=直接粘贴。")
+    exit(0)
+}
+
+// ── 四槽位对照实测（2026-11-30 用户仍要求「左倾/右倾=复制粘贴」）──
+//
+// 一次断电重开、一次测完四个槽位，把两种可能分开：
+// ① 后退/前进 = 复制/粘贴**宏**（与已验证成功的中键完全同编码）→ 验证「档位改了要断电重开才生效」
+// ② 左倾/右倾 = **鼠标左键/右键**（探针）→ 验证倾斜槽到底会不会被档位动作影响：
+//    若倾斜变成点击 → 槽位是生效的，可以继续找能用的复制编码；
+//    若依旧毫无反应 → 固件对倾斜走的是写死的那条路，板载这条路不存在。
+if probe4 {
+    print("── 四槽位对照实测：后退=复制宏 / 前进=粘贴宏 / 左倾=鼠标左键 / 右倾=鼠标右键 ──")
+    for (sector, ch) in [(copySector, "c"), (pasteSector, "v")] {
+        let (macro, _) = HIDPPOnboardMacro.fromText("^\(ch)")
+        let mv = HIDPPOnboard.writeMacro(sector: sector, macro: macro) ?? .writeFailed
+        print("  宏扇区 \(sector)（Ctrl+\(ch.uppercased())）：\(mv.reason)")
+    }
+    var e = HIDPPOnboardProfile(raw: live, buttonCount: 11)
+    e.setButton(3, action: .executeMacro(sector: UInt16(copySector), address: 0))  // 后退 = 复制
+    e.setButton(5, action: .executeMacro(sector: UInt16(pasteSector), address: 0)) // 前进 = 粘贴
+    e.setButton(6, action: .mouseButton(0x01))  // 左倾 → 鼠标左键（探针）
+    e.setButton(7, action: .mouseButton(0x02))  // 右倾 → 鼠标右键（探针）
+    e.refreshChecksum()
+    let v = HIDPPOnboard.writeProfile(sector: 1, profile: e) ?? .writeFailed
+    print("  写档位 1：\(v.reason)")
+    if let now = HIDPPOnboard.readProfileBytes(sector: 1) {
+        let p = HIDPPOnboardProfile(raw: now, buttonCount: 11)
+        print("  与提交逐字节一致：\(Array(now) == e.raw)  CRC有效：\(p.checksumValid)")
+        for i in [2, 3, 4, 5, 6, 7] {
+            print("  槽\(i) = \(hex(slotBytes(now, i)))  →  \(p.buttons[i].label)")
+        }
+    }
+    print("  ⚠️ 请务必【拨一下鼠标底部开关】（板载配置存在闪存，断电重开才重新加载）再测：")
+    print("    ① 后退键 → 应复制（选中文字后按）")
+    print("    ② 前进键 → 应粘贴")
+    print("    ③ 滚轮向左拨 → 若变成「左键点击」说明倾斜槽生效；若毫无反应说明固件写死了")
     exit(0)
 }
 

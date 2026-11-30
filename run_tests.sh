@@ -2044,6 +2044,50 @@ require(HIDPPOnboardAction.deviceFunction(0x02).isTiltFunction, "H56n 右倾必�
 require(!HIDPPOnboardAction.deviceFunction(0x07).isTiltFunction, "H56o Shift+DPI 不是倾斜")
 require(!HIDPPOnboardAction.mouseButton(0x04).isTiltFunction, "H56p 鼠标中键不是倾斜")
 
+// ---- H57 滚轮倾斜手势 → 动作（主机侧，2026-11-30 第五十七轮）----
+// 背景：真机实测（G502 X）**板载档位里的倾斜两格不接受任何自定义动作**（直设、宏都试过，
+// 写了没反应，横向滚动反而没了）→ 固件对倾斜走写死的「横向滚动」那条路。
+// 所以「左倾 = 复制、右倾 = 粘贴」只能在**主机侧**做：Smoose 认水平滚轮的方向。
+require(TiltGesture.action(rawX: -12, continuous: false, left: .copy, right: .paste) == .copy,
+        "H57a 向左拨滚轮必须执行左倾动作（复制）")
+require(TiltGesture.action(rawX: 12, continuous: false, left: .copy, right: .paste) == .paste,
+        "H57b 向右拨滚轮必须执行右倾动作（粘贴）")
+require(TiltGesture.action(rawX: 0, continuous: false, left: .copy, right: .paste) == nil,
+        "H57c 纯竖直滚动（水平量为 0）不算倾斜")
+require(TiltGesture.action(rawX: -12, continuous: true, left: .copy, right: .paste) == nil,
+        "H57d 触控板的横向滑动不算倾斜")
+require(TiltGesture.action(rawX: -12, continuous: false, left: .none, right: .paste) == nil,
+        "H57e 没配置动作的那一侧不应触发")
+require(TiltGesture.action(rawX: -12, continuous: false, left: .copy, right: .none) == .copy,
+        "H57f 只配了左倾时，向左拨仍要触发")
+require(TiltGesture.action(rawX: 12, continuous: false, left: .none, right: .none) == nil,
+        "H57g 两边都没配时不应触发")
+// 存档：必须能存进/读回来，且旧存档（没有这两个键）仍能解码
+var h57State = StoredState()
+h57State.tiltLeftAction = ButtonAction.copy.rawValue
+h57State.tiltRightAction = ButtonAction.paste.rawValue
+if let h57Data = try? JSONEncoder().encode(h57State),
+   let h57Back = try? JSONDecoder().decode(StoredState.self, from: h57Data) {
+    require(h57Back.tiltLeftAction == ButtonAction.copy.rawValue, "H57h 倾斜动作必须能存进存档并读回来")
+    require(h57Back.tiltRightAction == ButtonAction.paste.rawValue, "H57i 右倾动作必须能存进存档并读回来")
+} else {
+    require(false, "H57h 倾斜动作必须能存进存档并读回来")
+    require(false, "H57i 右倾动作必须能存进存档并读回来")
+}
+if let h57Old = try? JSONDecoder().decode(StoredState.self, from: Data("{}".utf8)) {
+    require(h57Old.tiltLeftAction == ButtonAction.none.rawValue, "H57j 旧存档没有倾斜字段时要默认「不执行操作」")
+    require(h57Old.tiltRightAction == ButtonAction.none.rawValue, "H57k 旧存档右倾也要默认「不执行操作」")
+} else {
+    require(false, "H57j 旧存档必须仍能解码")
+    require(false, "H57k 旧存档必须仍能解码")
+}
+// 配置快照必须含倾斜字段：否则改完设置引擎收不到（要重启才生效），
+// 而 ScrollReapplyPolicy 只在快照变化时才 apply —— 这里漏掉就是「改了没反应」。
+require(h57State.scrollConfigSnapshot.tiltLeftAction == ButtonAction.copy.rawValue,
+        "H57l 配置快照必须包含左倾动作（否则改了不生效）")
+require(h57State.scrollConfigSnapshot.tiltRightAction == ButtonAction.paste.rawValue,
+        "H57m 配置快照必须包含右倾动作（否则改了不生效）")
+
 if failures == 0 { print("H-OK") } else { exit(1) }
 HSWIFT
 if "$SWIFTC" $SMOOSE_SWIFT_EXTRA -Onone -sdk "$SDK" -target arm64-apple-macos14.0 -I Sources -o "$WORK/h" \
@@ -2385,6 +2429,20 @@ H56WFAILS=""
 /bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'backupMacro(sector:' || H56WFAILS="$H56WFAILS H56Wh"
 /bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'for (macroSector, macro) in macros' || H56WFAILS="$H56WFAILS H56Wi"
 if [ -z "$H56WFAILS" ]; then ok "H56_W 板载宏型快捷键（菜单 / 分配器 / 多宏写盘 / 倾斜拦截 / 宏备份）"; else bad "H56_W 板载宏型快捷键没接上$H56WFAILS"; fi
+
+echo "== H57_W: 滚轮倾斜手势接线（2026-11-30 第五十七轮）=="
+# 板载倾斜槽实测不支持自定义动作 → 「左倾=复制、右倾=粘贴」只能主机侧做。
+# 守卫盯**行为**：引擎里必须真的调用了 TiltGesture + ActionRunner，界面必须真的接了两个设置项。
+H57WFAILS=""
+/bin/echo "$(cat "$ROOT/Sources/Model.swift")" | /usr/bin/grep -q 'enum TiltGesture' || H57WFAILS="$H57WFAILS H57Wa"
+/bin/echo "$(cat "$ROOT/Sources/Model.swift")" | /usr/bin/grep -q 'var tiltLeftAction: String' || H57WFAILS="$H57WFAILS H57Wb"
+/bin/echo "$(cat "$ROOT/Sources/Model.swift")" | /usr/bin/grep -q 'tiltLeftAction: tiltLeftAction.rawValue' || H57WFAILS="$H57WFAILS H57Wc"
+/bin/echo "$(cat "$ROOT/Sources/Model.swift")" | /usr/bin/grep -q '@Published var tiltLeftAction: ButtonAction' || H57WFAILS="$H57WFAILS H57Wd"
+/bin/echo "$(cat "$ROOT/Sources/ScrollEngine.swift")" | /usr/bin/grep -q 'TiltGesture.action(rawX:' || H57WFAILS="$H57WFAILS H57We"
+/bin/echo "$(cat "$ROOT/Sources/ScrollEngine.swift")" | /usr/bin/grep -q 'ActionRunner.run(tiltAction)' || H57WFAILS="$H57WFAILS H57Wf"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'prefs.tiltLeftAction' || H57WFAILS="$H57WFAILS H57Wg"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'prefs.tiltRightAction' || H57WFAILS="$H57WFAILS H57Wh"
+if [ -z "$H57WFAILS" ]; then ok "H57_W 滚轮倾斜手势（配置 / 引擎判定 / 执行动作 / 界面接线）"; else bad "H57_W 滚轮倾斜手势没接上$H57WFAILS"; fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
 # 背景（用户 2026-11-06 反馈「鼠标静置后再动起步发黏、慢慢恢复正常」）：

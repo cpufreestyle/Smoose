@@ -311,6 +311,23 @@ final class ScrollEngine {
         let rawY = Self.raw(of: event, fixed: F.fixedY, point: F.pointY, line: F.lineY, continuous: continuous)
         let rawX = Self.raw(of: event, fixed: F.fixedX, point: F.pointX, line: F.lineX, continuous: continuous)
 
+        // 滚轮**倾斜**手势 → 执行指定动作（复制 / 粘贴 …）。
+        //
+        // 为什么在主机侧做：真机实测（G502 X）**板载档位里的倾斜两格不接受任何自定义动作**
+        // —— 直设快捷键没反应、宏引用也没反应（固件对倾斜走写死的「横向滚动」那条路）。
+        // 所以「左倾 = 复制、右倾 = 粘贴」只能在这里实现：认水平滚轮事件的方向。
+        // 注意只认**非连续**（滚轮类）设备，触控板的横向滑动不算倾斜。
+        lock.lock()
+        let tiltLeft = ButtonAction(rawValue: config.tiltLeftAction) ?? .none
+        let tiltRight = ButtonAction(rawValue: config.tiltRightAction) ?? .none
+        lock.unlock()
+        if let tiltAction = TiltGesture.action(rawX: rawX, continuous: continuous,
+                                              left: tiltLeft, right: tiltRight) {
+            ActionRunner.run(tiltAction)
+            publishMonitor(rawY: rawY, continuous: continuous, handled: true, deviceName: device?.name)
+            return nil   // 吞掉这次水平滚动：倾斜已经被当成动作，不再横向滚动
+        }
+
         lock.lock()
         guard let profile = cachedProfile else {
             lock.unlock()

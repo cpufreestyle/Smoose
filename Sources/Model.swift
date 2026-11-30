@@ -216,6 +216,28 @@ enum ButtonAction: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// 滚轮**倾斜**手势的判定（纯逻辑，便于离线断言）。
+///
+/// 背景：真机实测（G502 X，2026-11-30）**板载档位里的倾斜两格不接受任何自定义动作**
+/// —— 直设快捷键没反应、宏引用也没反应，固件对倾斜走的是写死的「横向滚动」那条路。
+/// 所以「左倾 = 复制、右倾 = 粘贴」只能在**主机侧**做：Smoose 认水平滚轮事件的方向。
+///
+/// 判定要点：
+///  · 触控板的横向滑动**不是**倾斜 → 连续设备（`continuous`）一律不算；
+///  · 水平量为 0（纯竖直滚动）不算；
+///  · 方向：水平量为负 = 向左拨（`rawX < 0`），为正 = 向右拨。
+enum TiltGesture {
+    /// 一次水平滚轮事件 → 要执行的动作；不是倾斜或没配置动作时返回 nil。
+    static func action(rawX: Double,
+                       continuous: Bool,
+                       left: ButtonAction,
+                       right: ButtonAction) -> ButtonAction? {
+        guard !continuous, rawX != 0 else { return nil }
+        let action = rawX < 0 ? left : right
+        return action == .none ? nil : action
+    }
+}
+
 // MARK: - 持久化结构
 
 /// 单台设备的滚动类型判定（v1.5.0）。
@@ -249,6 +271,15 @@ struct StoredState: Codable {
     var triggerOnMouseUp: Bool = false
     var appBindings: [String: [String: String]] = [:]
 
+    /// 滚轮**倾斜**手势要执行的动作（主机侧执行，需要 Smoose 在跑）。
+    ///
+    /// 为什么只能主机侧：真机实测（G502 X，2026-11-30）**板载档位里的倾斜两格不接受任何
+    /// 自定义动作** —— 直设快捷键（`80 02`）没反应、宏引用也没反应，固件对倾斜走的是
+    /// 写死的「横向滚动」那条路，不查动作槽（改它只会把横向滚动弄丢）。
+    /// 所以「左倾 = 复制、右倾 = 粘贴」只能在主机侧实现：Smoose 认水平滚轮事件的方向。
+    var tiltLeftAction: String = ButtonAction.none.rawValue
+    var tiltRightAction: String = ButtonAction.none.rawValue
+
     // 指针（LinearMouse 那一半）
     var pointerAccelManaged: Bool = false
     var pointerAccelerationValue: Double = 0
@@ -269,9 +300,11 @@ struct StoredState: Codable {
          pointerIncludeBuiltIn: Bool = false, pointerSpeedManaged: Bool = false,
         pointerSpeedFactor: Double = 1.0, cursorZoomEnabled: Bool = false,
         autoCheckUpdates: Bool = true,
-        swapBackForward: Bool = false,
-        triggerOnMouseUp: Bool = false, appBindings: [String: [String: String]] = [:],
-        deviceVerdicts: [String: DeviceVerdict] = [:]) {
+         swapBackForward: Bool = false,
+         triggerOnMouseUp: Bool = false, appBindings: [String: [String: String]] = [:],
+         deviceVerdicts: [String: DeviceVerdict] = [:],
+         tiltLeftAction: String = ButtonAction.none.rawValue,
+         tiltRightAction: String = ButtonAction.none.rawValue) {
         self.masterEnabled = masterEnabled
         self.ignoreTrackpad = ignoreTrackpad
         self.deviceVerdicts = deviceVerdicts
@@ -289,6 +322,8 @@ struct StoredState: Codable {
         self.swapBackForward = swapBackForward
         self.triggerOnMouseUp = triggerOnMouseUp
         self.appBindings = appBindings
+        self.tiltLeftAction = tiltLeftAction
+        self.tiltRightAction = tiltRightAction
     }
 
     init(from decoder: Decoder) throws {
@@ -311,6 +346,8 @@ struct StoredState: Codable {
         swapBackForward = try c.decodeIfPresent(Bool.self, forKey: .swapBackForward) ?? false
         triggerOnMouseUp = try c.decodeIfPresent(Bool.self, forKey: .triggerOnMouseUp) ?? false
         appBindings = try c.decodeIfPresent([String: [String: String]].self, forKey: .appBindings) ?? [:]
+        tiltLeftAction = try c.decodeIfPresent(String.self, forKey: .tiltLeftAction) ?? ButtonAction.none.rawValue
+        tiltRightAction = try c.decodeIfPresent(String.self, forKey: .tiltRightAction) ?? ButtonAction.none.rawValue
     }
 
     /// 按键绑定解析：per-app 覆盖 > global。返回 nil 表示该 App 没有覆盖、走全局。
@@ -388,7 +425,8 @@ enum SettingsTab: Int, CaseIterable {
 /// 与 StoredState.profile(for:)/bindings(for:)：
 ///   masterEnabled / global / apps / bindings / appBindings /
 ///   ignoreTrackpad / swapBackForward / triggerOnMouseUp /
-///   pointerSpeedManaged / pointerSpeedFactor / deviceVerdicts
+///   pointerSpeedManaged / pointerSpeedFactor / deviceVerdicts /
+///   tiltLeftAction / tiltRightAction（滚轮倾斜手势 → 动作）
 /// ⚠️ 不能复用 pointerSig：那只含 3 个 HID 加速度字段，ScrollEngine 一个都不读；
 ///    拿它当门控会让滚动曲线、倍率与按键绑定整体静默失效。
 struct ScrollConfigSnapshot: Equatable {
@@ -404,6 +442,10 @@ struct ScrollConfigSnapshot: Equatable {
     let appBindings: [String: [String: String]]
     let pointerSpeedManaged: Bool
     let pointerSpeedFactor: Double
+    /// 滚轮倾斜手势 → 动作（`handleWheel` 逐事件读取，改了必须重新 apply，
+    /// 否则要等下次启动才生效）。
+    let tiltLeftAction: String
+    let tiltRightAction: String
 }
 
 extension StoredState {
@@ -417,8 +459,10 @@ extension StoredState {
                              swapBackForward: swapBackForward,
                              triggerOnMouseUp: triggerOnMouseUp,
                              appBindings: appBindings,
-                             pointerSpeedManaged: pointerSpeedManaged,
-                             pointerSpeedFactor: pointerSpeedFactor)
+                              pointerSpeedManaged: pointerSpeedManaged,
+                              pointerSpeedFactor: pointerSpeedFactor,
+                              tiltLeftAction: tiltLeftAction,
+                              tiltRightAction: tiltRightAction)
     }
 }
 
@@ -454,6 +498,9 @@ final class Preferences: ObservableObject {
     @Published var swapBackForward: Bool = false
     @Published var triggerOnMouseUp: Bool = false
     @Published var appBindings: [String: [String: String]] = [:]
+    /// 滚轮倾斜手势 → 动作（主机侧；板载倾斜槽实测不支持自定义动作，只能这么做）。
+    @Published var tiltLeftAction: ButtonAction = .none
+    @Published var tiltRightAction: ButtonAction = .none
 
     private static let key = "smoose.state"
     private var saver: AnyCancellable?
@@ -482,7 +529,9 @@ final class Preferences: ObservableObject {
                     swapBackForward: swapBackForward,
                     triggerOnMouseUp: triggerOnMouseUp,
                     appBindings: appBindings,
-                    deviceVerdicts: deviceVerdicts)
+                    deviceVerdicts: deviceVerdicts,
+                    tiltLeftAction: tiltLeftAction.rawValue,
+                    tiltRightAction: tiltRightAction.rawValue)
     }
 
     func load() {
@@ -505,6 +554,8 @@ final class Preferences: ObservableObject {
         swapBackForward = s.swapBackForward
         triggerOnMouseUp = s.triggerOnMouseUp
         appBindings = s.appBindings
+        tiltLeftAction = ButtonAction(rawValue: s.tiltLeftAction) ?? .none
+        tiltRightAction = ButtonAction(rawValue: s.tiltRightAction) ?? .none
     }
 
     func persist() {
