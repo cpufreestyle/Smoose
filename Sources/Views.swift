@@ -2247,7 +2247,10 @@ struct OnboardProfilesView: View {
                      + "~/Library/Application Support/app.smoose.macos/onboard-backup/，写坏了可以照着备份还原。"
                      + "「无动作」之外的读不懂的动作会原样保留，不会被改写。"
                      + "⚠️ 鼠标可能把板载配置缓存在闪存里：写完如果按了没反应，把鼠标底部的开关拨一下（关机再开机）就会生效。"
-                     + "改动只作用于所选档位；改非当前档位要切过去才看得出效果（切换档位本版还没做）。")
+                     + "改动只作用于所选档位；改非当前档位要切过去才看得出效果（切换档位本版还没做）。"
+                     + "⚠️ **板载动作能写进去 ≠ 固件会执行**：本机实测（G502 X）把按键设成「复制/粘贴」这类键盘快捷键后，"
+                     + "写进去、读回来都对，但按了**没有任何反应**（倾斜轮的横向滚动反而没了）。"
+                     + "要把鼠标键变成复制/粘贴，请用「按键」页的侧键绑定（需要 Smoose 在运行）。")
                     .font(.system(size: 9))
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
