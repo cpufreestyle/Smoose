@@ -225,7 +225,9 @@ enum ButtonAction: String, Codable, CaseIterable, Identifiable {
 /// 判定要点：
 ///  · 触控板的横向滑动**不是**倾斜 → 连续设备（`continuous`）一律不算；
 ///  · 水平量为 0（纯竖直滚动）不算；
-///  · 方向：水平量为负 = 向左拨（`rawX < 0`），为正 = 向右拨。
+///  · 方向：**本机实测「向左拨」产生的是正的 `rawX`**（用户实测：设成左=复制时，
+///    拨左却出了粘贴）—— 所以 `rawX > 0` = 向左拨，`rawX < 0` = 向右拨。
+///    这跟系统「自然滚动」方向一致，界面里也写了「方向反了就把两个下拉框对调」。
 enum TiltGesture {
     /// 一次水平滚轮事件 → 要执行的动作；不是倾斜或没配置动作时返回 nil。
     static func action(rawX: Double,
@@ -233,7 +235,7 @@ enum TiltGesture {
                        left: ButtonAction,
                        right: ButtonAction) -> ButtonAction? {
         guard !continuous, rawX != 0 else { return nil }
-        let action = rawX < 0 ? left : right
+        let action = rawX > 0 ? left : right
         return action == .none ? nil : action
     }
 }

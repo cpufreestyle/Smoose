@@ -2048,20 +2048,24 @@ require(!HIDPPOnboardAction.mouseButton(0x04).isTiltFunction, "H56p 鼠标中键
 // 背景：真机实测（G502 X）**板载档位里的倾斜两格不接受任何自定义动作**（直设、宏都试过，
 // 写了没反应，横向滚动反而没了）→ 固件对倾斜走写死的「横向滚动」那条路。
 // 所以「左倾 = 复制、右倾 = 粘贴」只能在**主机侧**做：Smoose 认水平滚轮的方向。
-require(TiltGesture.action(rawX: -12, continuous: false, left: .copy, right: .paste) == .copy,
+require(TiltGesture.action(rawX: 12, continuous: false, left: .copy, right: .paste) == .copy,
         "H57a 向左拨滚轮必须执行左倾动作（复制）")
-require(TiltGesture.action(rawX: 12, continuous: false, left: .copy, right: .paste) == .paste,
+require(TiltGesture.action(rawX: -12, continuous: false, left: .copy, right: .paste) == .paste,
         "H57b 向右拨滚轮必须执行右倾动作（粘贴）")
 require(TiltGesture.action(rawX: 0, continuous: false, left: .copy, right: .paste) == nil,
         "H57c 纯竖直滚动（水平量为 0）不算倾斜")
 require(TiltGesture.action(rawX: -12, continuous: true, left: .copy, right: .paste) == nil,
         "H57d 触控板的横向滑动不算倾斜")
-require(TiltGesture.action(rawX: -12, continuous: false, left: .none, right: .paste) == nil,
+require(TiltGesture.action(rawX: 12, continuous: false, left: .none, right: .paste) == nil,
         "H57e 没配置动作的那一侧不应触发")
-require(TiltGesture.action(rawX: -12, continuous: false, left: .copy, right: .none) == .copy,
+require(TiltGesture.action(rawX: 12, continuous: false, left: .copy, right: .none) == .copy,
         "H57f 只配了左倾时，向左拨仍要触发")
 require(TiltGesture.action(rawX: 12, continuous: false, left: .none, right: .none) == nil,
         "H57g 两边都没配时不应触发")
+// 方向约定钉死：本机实测「向左拨」产生的是**正**的 rawX（用户实测左=复制时拨左却出了粘贴）。
+// 这条一旦被改反，用户看到的复制/粘贴又会颠倒，所以单独立一条断言。
+require(TiltGesture.action(rawX: 3, continuous: false, left: .copy, right: .paste) == .copy,
+        "H57n 向左拨（rawX 为正）必须走左倾动作 —— 方向约定不能反")
 // 存档：必须能存进/读回来，且旧存档（没有这两个键）仍能解码
 var h57State = StoredState()
 h57State.tiltLeftAction = ButtonAction.copy.rawValue
