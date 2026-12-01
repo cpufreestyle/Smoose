@@ -363,15 +363,6 @@ public enum HIDPPOnboardAction: Equatable {
         }
     }
 
-    /// 是否是「设备出厂就有的那个动作」之外的改写（写回前用于提示）。
-    public var isKnown: Bool {
-        switch self {
-        case .disabled, .mouseButton, .deviceFunction, .macro: return true
-        case .modifierKey, .consumerKey: return true
-        case .raw: return false
-        }
-    }
-
     /// 这个动作是不是「滚轮倾斜」（设备功能 0x01 左倾 / 0x02 右倾）。
     ///
     /// ⚠️ 真机实测（G502 X，2026-11-30）：**倾斜这两格不接受自定义动作**——
@@ -401,32 +392,18 @@ public enum HIDPPOnboardCatalog {
         (0x0B, "G-Shift"), (0x0C, "电池状态"), (0x0D, "选择档位"), (0x0E, "模式切换"),
     ]
 
-    /// 常用系统快捷键动作（2026-11-30 第五十三轮）。
+    /// **不再提供「直设快捷键」（`80 02`）目录项**（2026-11-30 第五十七轮精简时删除）。
     ///
-    /// 用户诉求：「我要让按键 7 有复制、按键 8 有粘贴」—— 即把鼠标的物理按键
-    /// 设成系统快捷键。板载动作格式里本来就有这一类
-    /// （`80 02 <修饰键> <键码>`），只是**目录里没列出来**，用户改不了。
-    ///
-    /// 修饰键位（与 Solaar 的 KEYMOD 一致）：Ctrl 0x01 / Shift 0x02 / Alt 0x04 / GUI 0x08。
-    /// 键码是 HID 键盘用法码（a=0x04 … z=0x1d）。
-    public static let shortcuts: [(label: String, modifiers: UInt8, key: UInt8)] = [
-        ("复制（Ctrl+C）", 0x01, 0x06),
-        ("粘贴（Ctrl+V）", 0x01, 0x19),
-        ("剪切（Ctrl+X）", 0x01, 0x1B),
-        ("全选（Ctrl+A）", 0x01, 0x04),
-        ("撤销（Ctrl+Z）", 0x01, 0x1D),
-        ("重做（Ctrl+Shift+Z）", 0x03, 0x1D),
-        ("查找（Ctrl+F）", 0x01, 0x09),
-        ("打印（Ctrl+P）", 0x01, 0x13),
-        ("保存（Ctrl+S）", 0x01, 0x16),
-    ]
+    /// 原因：真机实测（G502 X）直设快捷键**写得进、读得回、按了没反应** ——
+    /// 第五十三/五十四轮就是被它坑了两次（用户「左倾改复制不成功」「测试不成功」）。
+    /// 协议层仍然解析与编码 `80 02`（出厂档位里可能有这类值，必须原样保留），
+    /// 但界面上不再给这个入口，避免再制造「看着设置好了其实没用」的坑。
 
     /// **板载宏型**的系统快捷键（2026-11-30 第五十六轮，真机验证可执行）。
     ///
-    /// 与上面的 `shortcuts`（直设 `80 02`）的区别，这是本机**实测能按下就生效**的那种：
-    /// 直设快捷键写得进、读得回，但 G502 X 固件不执行（按了没反应）；
-    /// 做成宏（按下 + 松开）固件**会执行**，Ctrl 修饰键也生效
-    /// （中键绑打字宏、Ctrl+C 宏绑 DPI-shift 键，用户实测都能用）。
+    /// 这是本机**实测能按下就生效**的那种：做成宏（按下 + 松开）固件**会执行**，
+    /// Ctrl 修饰键也生效（中键绑打字宏「AB」「135790」能打出字、
+    /// Ctrl+C 宏绑 DPI-shift 键实测能复制 —— 用户确认「之前可以的 板载复制/粘贴」）。
     ///
     /// 修饰键位：Ctrl 0x01 / Shift 0x02 / Alt 0x04 / GUI 0x08（与 Solaar 的 KEYMOD 一致）。
     public static let macroShortcuts: [(label: String, modifiers: UInt8, key: UInt8)] = [

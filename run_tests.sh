@@ -1962,29 +1962,24 @@ require(HIDPPOnboardAction.macro(behavior: 1, sector: 6, address: 0).bytes == [0
         "H47t 停止宏的行为位必须原样编码回去（不能变成执行宏）")
 
 
-// ---- H52 常用系统快捷键动作（复制 / 粘贴 …）（2026-11-30 第五十三轮）----
-// 用户诉求：「我要让按键 7 有复制、按键 8 有粘贴」—— 把鼠标的物理按键设成系统快捷键。
-// 板载格式里本来就有这一类（80 02 <修饰键> <键码>），只是目录里没列出来，用户根本改不了。
-require(HIDPPOnboardCatalog.shortcuts.contains { $0.label.hasPrefix("复制") },
-        "H52a 快捷键目录必须有「复制」")
-require(HIDPPOnboardCatalog.shortcuts.contains { $0.label.hasPrefix("粘贴") },
-        "H52b 快捷键目录必须有「粘贴」")
-let h52Copy = HIDPPOnboardCatalog.shortcuts.first { $0.label.hasPrefix("复制") }!
-let h52Paste = HIDPPOnboardCatalog.shortcuts.first { $0.label.hasPrefix("粘贴") }!
-require(HIDPPOnboardAction.modifierKey(modifiers: h52Copy.modifiers, key: h52Copy.key).bytes
+// ---- H52 「直设快捷键」的协议层支持（复制 / 粘贴 …）----
+// 第五十七轮精简：界面上**已经撤掉**这个入口（真机实测本机固件不执行它），
+// 但 `80 02 <修饰键> <键码>` 的解析/编码必须继续可用 ——
+// 出厂档位里可能本来就存着这类值，读不懂就会被改写坏。
+require(HIDPPOnboardAction.parse([0x80, 0x02, 0x01, 0x06])
+        == .modifierKey(modifiers: 0x01, key: 0x06),
+        "H52a 必须能解析出厂档位里的 Ctrl+C")
+require(HIDPPOnboardAction.modifierKey(modifiers: 0x01, key: 0x06).bytes
         == [0x80, 0x02, 0x01, 0x06],
-        "H52c 复制（Ctrl+C）必须编码成 80 02 01 06")
-require(HIDPPOnboardAction.modifierKey(modifiers: h52Paste.modifiers, key: h52Paste.key).bytes
-        == [0x80, 0x02, 0x01, 0x19],
-        "H52d 粘贴（Ctrl+V）必须编码成 80 02 01 19")
+        "H52b 快捷键动作必须能原样编码回去（写回不能改坏用户的出厂值）")
 require(HIDPPOnboardAction.parse([0x80, 0x02, 0x01, 0x19])
         == .modifierKey(modifiers: 0x01, key: 0x19),
-        "H52e 快捷键动作必须能原样解析回来（写回不能把用户的快捷键改坏）")
+        "H52c Ctrl+V 必须能解析")
 require(HIDPPOnboardAction.parse([0x80, 0x02, 0x03, 0x1D])
         == .modifierKey(modifiers: 0x03, key: 0x1D),
-        "H52f Ctrl+Shift 组合（0x03）必须能解析")
+        "H52d Ctrl+Shift 组合（0x03）必须能解析")
 require(HIDPPOnboardAction.modifierKey(modifiers: 0x01, key: 0x1D).label.contains("Z"),
-        "H52g 快捷键动作要能显示成可读的文案")
+        "H52e 快捷键动作要能显示成可读的文案")
 
 
 // ---- H53 扇区可信性校验（防串扰，2026-11-30 第五十五轮）----
@@ -2409,12 +2404,20 @@ if [ "$H50MANAGER" != "2" ]; then H50WFAILS="$H50WFAILS H50Wa(枚举样板应只
 /bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'w.contentView = nil' || H50WFAILS="$H50WFAILS H50We"
 if [ -z "$H50WFAILS" ]; then ok "H50_W 精简与资源释放（枚举统一 / 同 options 关闭 / 关窗释放内容）"; else bad "H50_W$H50WFAILS"; fi
 
-echo "== H52_W: 快捷键动作接线（2026-11-30 第五十三轮）=="
+echo "== H52_W: 「直设快捷键」入口必须留在界面之外（2026-11-30 第五十七轮改写）=="
+# 原本这条守卫是「快捷键菜单要接上」；真机实测证明直设 `80 02` 本机固件不执行后，
+# 界面入口被撤掉（第五十七轮精简）。这里改成**反向守卫**：
+# 谁再把已知不生效的入口加回界面，就要在这里变红。
+# （协议层仍支持 80 02 解析/编码，由 H52a–H52e 覆盖。）
 H52WFAILS=""
-/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '快捷键（板载宏）…' || H52WFAILS="$H52WFAILS H52Wa"
-/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'HIDPPOnboardCatalog.shortcuts' || H52WFAILS="$H52WFAILS H52Wb"
-/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'modifierKey(modifiers: sc.modifiers' || H52WFAILS="$H52WFAILS H52Wc"
-if [ -z "$H52WFAILS" ]; then ok "H52_W 快捷键动作（菜单子项 / 目录 / 赋值）"; else bad "H52_W 快捷键动作没接上$H52WFAILS"; fi
+if /usr/bin/grep -q 'HIDPPOnboardCatalog.shortcuts' "$ROOT/Sources/Views.swift"; then
+    H52WFAILS="$H52WFAILS H52Wa(直设快捷键入口已证伪，不该再出现在界面)"
+fi
+if /usr/bin/grep -q 'public static let shortcuts' "$ROOT/Sources/HIDPPProtocol.swift"; then
+    H52WFAILS="$H52WFAILS H52Wb(直设快捷键目录已删，别再加回来)"
+fi
+/usr/bin/grep -q 'public static let macroShortcuts' "$ROOT/Sources/HIDPPProtocol.swift" || H52WFAILS="$H52WFAILS H52Wc"
+if [ -z "$H52WFAILS" ]; then ok "H52_W 直设快捷键入口保持在界面外（反向守卫）"; else bad "H52_W$H52WFAILS"; fi
 
 echo "== H56_W: 板载宏型快捷键接线（2026-11-30 第五十六轮）=="
 # ① 「快捷键（板载宏）」菜单项必须真的调 assignShortcut（不是只写个目录就完事）；

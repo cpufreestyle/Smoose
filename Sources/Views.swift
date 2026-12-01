@@ -2098,8 +2098,10 @@ struct OnboardProfilesView: View {
                     .font(.system(size: 10))
                     .disabled(model.busy)
             }
-            // 打开这一区就把板载配置读出来（只读），不用用户多点一次。
-            .onAppear { model.load() }
+            // 第一次进入这一区才自动读（只读）：以前每次 .onAppear 都重读一遍，
+            // 而切个标签页就会触发 —— 反复开 IOHID 会话、重建视图树，白付内存与设备开销（第五十七轮精简）。
+            // 数据过期或想强制重读，点旁边的「重新读取板载档位」。
+            .onAppear { if model.overview == nil { model.load() } }
 
             if let overview = model.overview {
                 HStack(spacing: 6) {
@@ -2214,10 +2216,12 @@ struct OnboardProfilesView: View {
                                     }
                                 }
                                 Divider()
-                                // 系统快捷键（复制 / 粘贴 / 剪切 …）：
-                                // 用户明确要求「让某个按键变成复制/粘贴」，必须一眼能找到。
-                                // **板载宏型**是真机实测按了能生效的那种；
-                                // 「直设」那种（80 02）本机固件不执行，单列一个子菜单并写清楚。
+                                // 系统快捷键（复制 / 粘贴 / 剪切 …）：用户明确要求
+                                // 「让某个按键变成复制/粘贴」，必须一眼能找到。
+                                //
+                                // 这里**只留板载宏型**：真机实测（G502 X）直设快捷键（`80 02`）
+                                // 写得进、读得回、按了没反应 —— 第五十三/五十四轮就是被它坑了两轮，
+                                // 所以不再把它做成入口（协议层仍能解析 80 02，出厂档位里的这类值原样保留）。
                                 Menu("快捷键（板载宏）…") {
                                     ForEach(HIDPPOnboardCatalog.macroShortcuts, id: \.label) { sc in
                                         Button(sc.label) {
@@ -2225,14 +2229,6 @@ struct OnboardProfilesView: View {
                                                                  modifiers: sc.modifiers,
                                                                  key: sc.key,
                                                                  label: sc.label)
-                                        }
-                                    }
-                                }
-                                Menu("快捷键（直设，本机固件不执行）…") {
-                                    ForEach(HIDPPOnboardCatalog.shortcuts, id: \.label) { sc in
-                                        Button(sc.label) {
-                                            model.setAction(.modifierKey(modifiers: sc.modifiers, key: sc.key),
-                                                            forButton: index)
                                         }
                                     }
                                 }
