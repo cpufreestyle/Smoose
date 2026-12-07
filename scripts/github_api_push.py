@@ -7,6 +7,7 @@
 """
 import base64
 import json
+import os
 import subprocess
 import sys
 import urllib.request
@@ -14,15 +15,22 @@ import urllib.request
 REPO = "cpufreestyle/Smoose"
 API = f"https://api.github.com/repos/{REPO}"
 ROOT = "/Users/a1-6/AI Shared/repo/Smoose"   # 绝对路径：launchd 上下文里没有 cwd
+# 清单自动生成：Sources / Tests / scripts 全量 + 关键配置与文档。
+# 手写清单漏过文件（见 SPEC §68.6），所以这里改成 glob；下面 STILL_MISSING 自检兜底。
+def _glob(prefix, suffixes):
+    out = []
+    for name in sorted(os.listdir(f"{ROOT}/{prefix}")):
+        if name.endswith(suffixes):
+            out.append(f"{prefix}/{name}")
+    return out
+
+
 FILES = [
-    "HANDOFF.md", "README.md", "SPEC.md", "Resources/Info.plist", "run_tests.sh", "build.sh", ".gitignore",
-    "Sources/App.swift", "Sources/HIDPPProtocol.swift", "Sources/LogitechHIDPP.swift", "Sources/Views.swift",
-    "Sources/Model.swift", "Sources/ScrollEngine.swift",
-    "Probe/HIDPPOnboardCopyPaste.swift", "Probe/HIDPPOnboardRead.swift", "Probe/HIDPPDeviceDiag.swift",
-    "Probe/HIDPPNameProbe.swift", "Probe/HIDPPOnboardProbe.swift",
-    "scripts/github_api_push.py", "scripts/ax_dump.swift",
-]
-# 上一轮清理掉的实验探针：仓库里也要一起删，否则远端仍留着 13 个没人引用的文件。
+    "HANDOFF.md", "README.md", "SPEC.md", "run_tests.sh", "build.sh", ".gitignore",
+    "Resources/Info.plist", "Resources/AppIcon.icns",
+] + _glob("Sources", (".swift", ".c", ".h")) + _glob("Tests", (".swift",)) \
+    + _glob("scripts", (".sh", ".py")) + _glob("Probe", (".swift",))
+
 DELETES = [
     "Probe/AXCursorZoomProbe.swift", "Probe/AXHelpProbe.swift", "Probe/AccelReadProbe.swift",
     "Probe/HIDPPCopyPasteBindProbe.swift", "Probe/HIDPPMacroProbe.swift", "Probe/HIDPPMacroWriteProbe.swift",
@@ -30,7 +38,7 @@ DELETES = [
     "Probe/HIDPPNonIdempotentRoundTrip.swift", "Probe/HIDPPOnboardWriteProbe.swift",
     "Probe/HIDPPReadOnlyProbe.swift", "Probe/HIDPPTiltTest.swift", "Probe/main.swift",
 ]
-MESSAGE = "perf: v1.5.6 —— 产物 strip（−53% Mach-O）+ 关窗释放整个 NSWindow + 清剩余死代码与远端废弃探针"
+MESSAGE = "fix: v1.5.7 —— 修复指针 event client 提前 dealloc 导致的 os_unfair_lock 崩溃；推送清单改自动生成 + 漂移自检"
 
 
 def token():
@@ -78,6 +86,40 @@ base_commit = ref["object"]["sha"]
 base = api("GET", f"/git/commits/{base_commit}")
 print("remote main =", base_commit[:10], "|", base["message"].splitlines()[0])
 
+# ── 自检：本地改了、远端没有、又不在 FILES 里的文件 ────────────────────────────
+# 手写 FILES 清单一定会漏（第六十轮就漏了 Sources/PointerController.swift 和 build.sh，
+# 结果「照仓库克隆构建的 App」和「线上安装包」根本不是一份代码）。
+# 这里把远端 tree 的 blob hash 与本地 git-hash-object 逐个比，差异一律打印出来。
+def local_blob_sha(path):
+    with open(f"{ROOT}/{path}", "rb") as fh:
+        raw = fh.read()
+    import hashlib
+    return hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
+
+
+SKIP_DIRS = {".git", "build", "dist", "logs", "work", ".build", ".scratch",
+             ".tmp_check", ".tmp_verify", ".qoder-input-images", "backups"}
+tree_entries = api("GET", f"/git/trees/{base['tree']['sha']}?recursive=True")["tree"]
+remote = {t["path"]: t["sha"] for t in tree_entries if t["type"] == "blob"}
+drift = []
+for dirpath, dirnames, filenames in os.walk(ROOT):
+    dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+    for fn in filenames:
+        rel = os.path.relpath(os.path.join(dirpath, fn), ROOT)
+        if rel not in remote or rel in FILES or rel.endswith(".DS_Store"):
+            continue
+        try:
+            if local_blob_sha(rel) != remote[rel]:
+                drift.append(rel)
+        except OSError:
+            pass
+if drift:
+    print("⚠️ 以下文件远端有、本地已改，但**不在 FILES 清单里** —— 本次提交不会带上它们：")
+    for d in sorted(drift):
+        print("    ", d)
+else:
+    print("✓ 自检：没有「本地已改但未列入 FILES」的远端文件")
+
 blobs = {}
 for f in FILES:
     with open(f"{ROOT}/{f}", "rb") as fh:
@@ -87,10 +129,16 @@ for f in FILES:
     print("blob", f, b["sha"][:10])
 
 base_tree = base["tree"]["sha"]
+# 只删远端**确实存在**的路径：对不存在的路径发 sha:null，GitHub 会整个 tree 报 422
+# （2026-12-07 就栽过一次 —— 上一轮已删掉的 13 个探针又被列进 DELETES）。
+active_deletes = [d for d in DELETES if d in remote]
+skipped = [d for d in DELETES if d not in remote]
+if skipped:
+    print(f"  （跳过 {len(skipped)} 个远端已不存在的删除项）")
 tree = api("POST", "/git/trees", {
     "base_tree": base_tree,
     "tree": [{"path": f, "mode": "100644", "type": "blob", "sha": blobs[f]} for f in FILES]
-            + [{"path": d, "mode": "100644", "type": "blob", "sha": None} for d in DELETES],
+            + [{"path": d, "mode": "100644", "type": "blob", "sha": None} for d in active_deletes],
 })
 print("tree", tree["sha"][:10])
 

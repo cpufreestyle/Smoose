@@ -197,6 +197,16 @@ final class PointerController: ObservableObject {
     /// 必须是 var：真机实测长时间运行后旧 client 的 `IOHIDServiceClientSetProperty`
     /// 会静默失效（写回显成功、读回恒 0），只有重建 event system client 才恢复。
     private var hidClient = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
+    /// ⚠️ 重建时**旧 client 绝不能被释放**：`devices` 里存的是它的 `IOHIDServiceClient`，
+    /// 而 IOKit 的同步调用会泵 CFRunLoop，期间可能重入到 SwiftUI 视图刷新去读这些 service。
+    /// 旧父对象一旦 dealloc，其内部 `os_unfair_lock` 就是野内存，libplatform 直接 abort：
+    /// `BUG IN CLIENT OF LIBPLATFORM: os_unfair_lock is corrupt`
+    /// （2026-12-07 v1.5.6 真机崩溃：运行 13 小时后，主线程 `ViewBodyAccessor.updateBody` →
+    /// `IOHIDServiceClientCopyProperty`；同时另一线程正停在 `IOHIDManager` 的 mach 回调里）。
+    /// 这里用数组把旧 client 一直持有 → 锁内存始终有效，最坏只是读到重建前的旧值。
+    /// 上限只是防止极端情况（反复自愈重建）无界增长；能被引用的 service 只可能来自最近的枚举。
+    private var retiredClients: [IOHIDEventSystemClient] = []
+    private static let retiredClientsCap = 16
     private var lastRebuild = Date.distantPast
     /// 连续写入失败轮数，达到阈值触发重建 + 全量重枚举。
     private var consecutiveFailures = 0
@@ -243,12 +253,25 @@ final class PointerController: ObservableObject {
         }
     }
 
+    /// 把当前 event system client 收进「保留名单」，**不释放**（见 `retiredClients` 的注释）。
+    /// 注意 `IOHIDEventSystemClientCreateSimpleClient` 在本 SDK 里返回**非 Optional**，
+    /// 所以这里不能靠 `if let` 判失败 —— 只负责保活，不做 nil 分支。
+    private func retireHIDClient() {
+        retiredClients.append(hidClient)
+        if retiredClients.count > Self.retiredClientsCap {
+            retiredClients.removeFirst(retiredClients.count - Self.retiredClientsCap)
+        }
+    }
+
     // MARK: - 设备发现
 
     func refresh(force: Bool) {
         // 全量重刷时重建 client：启动早期 HID 未就绪、长时间运行句柄失效、
         // 设备重新枚举这三种情况都只有新建 client 才能真正写进去。
         if force {
+            // 顺序：先把正在用的 client 保活收起来，再换新的。
+            // 反过来（直接赋值）会让旧父对象当场 dealloc → 见 `retiredClients` 注释里的崩溃。
+            retireHIDClient()
             hidClient = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
         }
         guard let services = IOHIDEventSystemClientCopyServices(hidClient) as? [IOHIDServiceClient] else {

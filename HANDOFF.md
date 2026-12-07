@@ -96,6 +96,38 @@
 > 只是左右互换 —— 「有没有触发」类的断言发现不了这种错，必须把约定钉死。
 > 界面里仍保留「方向反了就把两个下拉框对调」的兜底（不同驱动投递的符号方向未必一致）。
 >
+> **2026-12-07 第六十轮（用户「刚有报错」→ 定位并修复 v1.5.6 的真机崩溃：指针 event client 被提前 dealloc；PASS=129 FAIL=0，已发 v1.5.7）**：
+> **症状**：`DiagnosticReports/Retired/Smoose-2026-12-07-230053.ips` ——
+> `EXC_BREAKPOINT` + `asi: BUG IN CLIENT OF LIBPLATFORM: os_unfair_lock is corrupt`；
+> 主线程栈顶是 `_os_unfair_lock_corruption_abort ← _IOHIDEventSystemClientCopyPropertyForService ← IOHIDServiceClientCopyProperty`，
+> 再往下是 `ViewBodyAccessor.updateBody`（**正在刷 SwiftUI 视图**）。
+> `procLaunch 10:04:48 → captureTime 23:00:48`：跑满 **13 小时**才崩，且是历史上**第一份** Smoose 崩溃报告 → 我上一版引入的回归。
+> **根因（`PointerController.refresh(force:)`）**：原来是 `hidClient = IOHIDEventSystemClientCreateSimpleClient(...)`，
+> 旧 `IOHIDEventSystemClient` 当场 dealloc，而 `devices: [MouseDevice]` 里存的是它的 `IOHIDServiceClient`
+> （子对象不保证 retain 父 client）。IOKit 的**同步调用会泵 CFRunLoop**（崩溃报告里 thread 3 正停在
+> `__IOHIDManagerDeviceAdded → IOHIDDeviceRegisterInputValueCallback → mach_msg2_trap` 就是证据），
+> 于是在「旧父对象已释放、新枚举未完成」这段窗口里视图刷新能重入调用旧 service → 踩进已回收内存里的
+> `os_unfair_lock` → libplatform 判锁损坏直接 abort。**「锁损坏」而非死锁，正是内存已回收的特征**，所以加锁治不了。
+> **修法**：加 `retiredClients: [IOHIDEventSystemClient]`（上限 16），重建前先 `retireHIDClient()` 把旧对象**保活**。
+> 父对象不死 → 锁内存始终有效 → 最坏只读到重建前的旧值。放弃两个替代方案并记进 SPEC §68.3：
+> 「重建前 `devices = []`」会让指针页每次自愈重建闪一下空列表；「不重建 client」则回到
+> 第四十六轮实测过的「旧 client 写回静默失效」老问题。
+> **过程中自己踩的两个坑（都已写进 SPEC）**：
+> ① `IOHIDEventSystemClientCreateSimpleClient` 在本 SDK **返回非 Optional**，我第一版写 `if let fresh = ...` 直接编译失败；
+> ② 新守卫里又用了 **`/bin/printf`**（macOS 上是 `/usr/bin/printf`），导致条件恒不成立；而我第一次做「变异验证」时
+>    是**手敲等价命令**（用的是内建 `printf`），把这个问题完全掩盖掉了 —— 教训：**守卫要按脚本里的原样跑**，
+>    本轮把 H59 整块抽出来在临时 ROOT 下对「修复版 / 变异版」各跑一次才算验证（修复版绿、变异版 H59We 红）。
+>    顺带 `sed 's|/bin/printf|/usr/bin/printf|g'` 把原有的 `/usr/bin/printf` 改成了 `/usr/usr/bin/printf`
+>    （子串陷阱），已发现并修回，`bash -n` 通过。
+> **崩溃可读性**：`build.sh` 现在先 `cp` 一份未 strip 的 `build/Smoose.unstripped` 再 strip。
+> 这次崩溃报告里属于我们自己的三帧全是「无符号」，定位绕了远路 —— 发布产物照旧 strip（1.5.7 Mach-O 1,423,824 字节）。
+> **顺带查出一个流程缺陷**：`scripts/github_api_push.py` 的 `FILES` 是手写的，**漏了 `Sources/PointerController.swift`**
+> （以及 `build.sh`）—— 也就是说 GitHub 上那份源码既没有第四十六轮的指针页修复、也没有这次的崩溃修复，
+> **「照仓库克隆构建的 App」≠「线上安装包」**。已把 FILES 改成 glob 自动生成（Sources/Tests/scripts/Probe 全量，39 个文件），
+> 并加了自检：拉远端 tree 的 blob hash 与本地逐个比对，把「本地已改但不在 FILES 里」的文件**打印出来**（SPEC §68.6）。
+> **交付**：harness **PASS=129 FAIL=0**（新增 H59_W 五条，已做变异验证）；部署 `/Applications/Smoose.app` = **1.5.7 / build 21**，
+> Mach-O `1,423,824`、签名有效（TeamID `6U2DQJ6Z2N`）；GitHub `main` 与线上 **v1.5.7** 见本轮末尾补记。
+>
 > **2026-12-07 第五十九轮（用户「好了 精简垃圾和内存占用」→ 产物 strip + 剩余死代码 + 关窗释放整个窗口；PASS=128 FAIL=0，已发 v1.5.6）**：
 > **先量后改**：新进程同流程实测 —— 关窗基线 39.4 MB，开指针页 66.5 MB（peak 67.5 MB），
 > 关窗 70 秒后 55.8 MB。`leaks` 报 0（第五十三轮已证常驻路径无无界泄漏），

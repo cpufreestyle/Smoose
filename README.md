@@ -10,8 +10,8 @@
 App 内「关于 → 检查更新」自动升级；覆盖安装保留辅助功能授权，无需重新授权。
 每个 Release 页面都附有变更说明与安装包 sha256，可自行核对。
 
-当前线上最新版本 **1.5.6**（2026-12-07 发布，asset `Smoose-1.5.6.zip` 1,122,603 字节，
-sha256 `b0cc1cca163721e121929d52ced4133b0151bae845a0134a4e23e7a4369f974c`），
+当前线上最新版本 **1.5.7**（2026-12-07 发布，asset `Smoose-1.5.7.zip` 1,122,675 字节，
+sha256 `4f50e00a4757b3c95334ec05ea750e53d8320960e1eb16cae09ee010d1fb36bc`），
 `releases/latest` 已指向该版本。判断是否发版只认 `releases/latest` 的 tag 与 asset digest，
 别拿本地 `dist/` 比对 —— 本地 `release.sh` 重跑会产出字节不同的新包。
 

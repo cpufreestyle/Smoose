@@ -45,10 +45,13 @@ cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 
-# 发布产物剥离符号表：实测 Mach-O 3,012,288 → 1,426,544 字节（−53%），zip 随之变小。
+# 发布产物剥离符号表：实测 Mach-O 3,012,288 → 1,423,184 字节（−53%），zip 随之变小。
 # ⚠️ 必须放在 codesign **之前**：strip 会改动 Mach-O，已有签名立刻失效。
-# 代价：崩溃日志里没有本地函数符号名（Swift 运行时元数据在 __TEXT 里，不受影响，
-# 类型名与调用栈地址仍在；需要符号化时用未 strip 的 build 产物）。
+# 代价：崩溃日志里没有本地函数符号名（Swift 运行时元数据在 __TEXT 里，不受影响）。
+# 所以先留一份未 strip 的副本：2026-12-07 v1.5.6 崩溃报告里属于我们自己的三帧全是「无符号」，
+# 定位 `IOHIDServiceClientCopyProperty` 的调用点因此绕了远路。副本落在 build/（已 gitignore）。
+/bin/echo "→ 保留未 strip 副本（崩溃符号化用）"
+/bin/cp "$APP/Contents/MacOS/$NAME" "$BUILD/$NAME.unstripped" || /bin/echo "⚠️ 副本保存失败（不影响产物）" >&2
 /bin/echo "→ stripping symbols"
 /usr/bin/strip "$APP/Contents/MacOS/$NAME" || /bin/echo "⚠️ strip 失败，继续（产物只是偏大）" >&2
 

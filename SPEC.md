@@ -2559,3 +2559,90 @@ macOS 的 malloc 把已释放的页留在 zone 里当脏页，`Physical footprin
 
 顺带：`Scripts/` 与 `scripts/` 在大小写不敏感的 APFS 上是**同一个目录**（同 inode），
 不是重复垃圾；磁盘上的真名是 `scripts/`，与全部 37 处引用一致。
+
+## 68. 指针 event client 的生命周期：一次真机崩溃的定位（2026-12-07 第六十轮 · v1.5.7）
+
+### 68.1 症状
+
+`~/Library/Logs/DiagnosticReports/Retired/Smoose-2026-12-07-230053.ips`：
+
+```
+exception:  EXC_BREAKPOINT (SIGKILL)
+asi:        BUG IN CLIENT OF LIBPLATFORM: os_unfair_lock is corrupt
+thread 0 (main):
+  _os_unfair_lock_corruption_abort
+  _IOHIDEventSystemClientCopyPropertyForService
+  IOHIDServiceClientCopyProperty
+  <Smoose 三帧，因 strip 无符号>
+  ViewBodyAccessor.updateBody(of:changed:)   ← 正在刷 SwiftUI 视图
+```
+
+`procLaunch 10:04:48 → captureTime 23:00:48`：**运行整整 13 小时后才崩**，所以不是启动期问题。
+这是收集到的历史里**第一份** Smoose 崩溃报告 —— 新引入的回归。
+
+### 68.2 根因
+
+`PointerController.refresh(force:)` 原来是这样：
+
+```swift
+if force { hidClient = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault) }
+```
+
+`hidClient` 一被替换，**旧 `IOHIDEventSystemClient` 当场 dealloc**；但 `devices: [MouseDevice]`
+里存的是它的 `IOHIDServiceClient`（父对象死了，子对象还活着并被 `@Published` 持有）。
+关键一环：**IOKit 的同步调用会泵 CFRunLoop**（thread 3 正停在 `IOHIDManager` 的
+`IODispatchCalloutFromCFMessage` → `IOHIDDeviceRegisterInputValueCallback` 就是证据），
+所以在旧父对象已释放、新枚举还没完成的那段时间里，视图刷新能重入并调
+`IOHIDServiceClientCopyProperty(旧service, ...)` → 踩进已释放内存里的 `os_unfair_lock`
+→ libplatform 判定锁损坏直接 abort。
+
+「锁损坏」而不是死锁/双锁，正是**父对象内存已回收**的特征 —— 这也是为什么单纯加锁没用。
+
+### 68.3 修法：旧 client **保活**，永不 dealloc
+
+```swift
+private var retiredClients: [IOHIDEventSystemClient] = []   // 上限 16
+private func retireHIDClient() { retiredClients.append(hidClient); …trim… }
+
+if force { retireHIDClient(); hidClient = IOHIDEventSystemClientCreateSimpleClient(…) }
+```
+
+保留父对象后，其内部锁内存始终有效：最坏只是读到重建前的旧值，不会崩。
+代价可控：一次重建只留一个小对象 + 一个 mach port，上限 16 个；且能被引用的 service
+只可能来自最近的枚举。
+
+**没做的替代方案**（以及为什么）：
+- 「重建前先 `devices = []`」——不崩了，但指针页每次自愈重建都会闪一下空列表；
+- 「给所有访问加锁」——问题不是并发竞争，是**内存已释放**，加锁治不了；
+- 「`hidClient` 改成永不重建」——第四十六轮前后就实测过旧 client 的 `SetProperty`
+  会静默失效（写回显示成功、读回恒 0），必须能重建。
+
+### 68.4 顺带修的两处
+
+1. **`IOHIDEventSystemClientCreateSimpleClient` 在本 SDK 返回非 Optional** —— 我第一版写了
+   `if let fresh = …`，直接编译失败（harness 是「警告即错误」，当场拦下）。
+2. **`build.sh` 现在保留一份未 strip 的 `build/Smoose.unstripped`**：这次崩溃报告里属于
+   我们自己的三帧全是「无符号」，定位调用点绕了远路。发布产物照旧 strip（−53%），符号化用副本。
+
+### 68.5 守卫（可抓红已验证）
+
+`H59_W`：`retiredClients.append(hidClient)` 在位、有上限、
+且**重建那一行的前两行内必须有 `retireHIDClient()`**（把修复删掉 → 立刻红，已实测）。
+锚点必须行首锚定：属性声明 `private var hidClient = IOHIDEventSystemClientCreate…`
+含同样的子串，不锚会误报。
+
+### 68.6 暴露的流程缺陷：推送清单漏文件
+
+本轮核对发现 **远端 `Sources/PointerController.swift` 与本地不一致**（`build.sh` 也是）——
+`scripts/github_api_push.py` 的 `FILES` 是手写清单，漏了这个文件，于是第四十六轮的改动
+和这次的崩溃修复都只在本机、没在 GitHub。也就是说**照仓库克隆构建出的 App ≠ 线上安装包**。
+⇒ 推送脚本加了自检：拉远端 tree 的 blob hash 与本地逐个比对，**把「不一致但不在 FILES 里」的文件直接打印出来**，
+以后漏项会在推送时直接打印出来，而不是静默留在本地。
+
+### 68.7 教训（写死在这里）
+
+- **持有 IOKit 子对象时，别释放它的父对象。** `IOHIDServiceClient` / `IOHIDDevice` 这类
+  子对象不保证 retain 父 client；一旦父对象 dealloc，后续调用不是报错而是**踩野内存**。
+- **strip 会牺牲崩溃可读性**：发布可以 strip，但必须留未 strip 副本，否则崩溃报告里
+  自己的帧全是 `?`。
+- **手写文件清单一定会漏**：同步/发布脚本要能自检「还有什么是本地改了、远端没有的」。

@@ -2480,6 +2480,28 @@ done
 /bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'HIDPPDPICommand.featureID >> 8' || H58WFAILS="$H58WFAILS H58Wg"
 if [ -z "$H58WFAILS" ]; then ok "H58_W 关窗释放整个窗口 / 重建路径 / strip 先于签名 / 死代码不复活"; else bad "H58_W 内存与产物精简没接上$H58WFAILS"; fi
 
+echo "== H59_W: 指针 client 生命周期（2026-12-07 v1.5.6 崩溃修复）=="
+# 真机崩溃：os_unfair_lock is corrupt，主线程 IOHIDServiceClientCopyProperty。
+# 根因是 refresh(force:) 直接替换 hidClient → 旧父对象当场 dealloc，而 devices 里还留着
+# 它的 IOHIDServiceClient（IOKit 同步调用会泵 CFRunLoop，期间可重入到视图刷新）。
+# 守卫盯「旧 client 被保留」这件事本身，而不是盯某句注释。
+H59WFAILS=""
+/bin/echo "$(cat "$ROOT/Sources/PointerController.swift")" | /usr/bin/grep -q 'retiredClients.append(hidClient)' || H59WFAILS="$H59WFAILS H59Wa"
+/bin/echo "$(cat "$ROOT/Sources/PointerController.swift")" | /usr/bin/grep -q 'retiredClientsCap' || H59WFAILS="$H59WFAILS H59Wb"
+# 重建点必须紧跟在 retireHIDClient() 之后（锚定行首：属性声明含同样子串，不锚会误报）
+PCSRC="$(cat "$ROOT/Sources/PointerController.swift")"
+ASSIGN_LINE="$(/usr/bin/printf '%s' "$PCSRC" | /usr/bin/grep -nE '^ *hidClient = IOHIDEventSystemClientCreateSimpleClient' | head -1 | /usr/bin/cut -d: -f1)"
+if [ -z "$ASSIGN_LINE" ]; then
+  H59WFAILS="$H59WFAILS H59Wd(重建点丢了)"
+else
+  RETIRED_FIRST="$(/usr/bin/printf '%s' "$PCSRC" | /usr/bin/grep -n 'retireHIDClient()' | head -1 | /usr/bin/cut -d: -f1)"
+  /usr/bin/printf '%s' "$PCSRC" | /usr/bin/sed -n "$((ASSIGN_LINE-2)),$((ASSIGN_LINE-1))p" | /usr/bin/grep -q 'retireHIDClient()' || H59WFAILS="$H59WFAILS H59We(直接替换 hidClient，旧 client 会被 dealloc)"
+fi
+[ -n "$RETIRED_FIRST" ] || H59WFAILS="$H59WFAILS H59Wf(retireHIDClient 没被调用)"
+# 构建要留未 strip 副本，否则崩溃报告里我们自己的帧全是「无符号」
+/bin/echo "$(cat "$ROOT/build.sh")" | /usr/bin/grep -q 'unstripped' || H59WFAILS="$H59WFAILS H59Wf"
+if [ -z "$H59WFAILS" ]; then ok "H59_W 旧 event client 保活 / 重建点前必先 retire / 保留未 strip 副本"; else bad "H59_W 指针 client 生命周期没接上$H59WFAILS"; fi
+
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
 # 背景（用户 2026-11-06 反馈「鼠标静置后再动起步发黏、慢慢恢复正常」）：
 # 接管加速度=0 依赖 HID 参数持续保持。鼠标省电挂起 / 重枚举后 macOS 把
