@@ -2099,7 +2099,8 @@ struct OnboardProfilesView: View {
                     .disabled(model.busy)
             }
             // 第一次进入这一区才自动读（只读）：以前每次 .onAppear 都重读一遍，
-            // 而切个标签页就会触发 —— 反复开 IOHID 会话、重建视图树，白付内存与设备开销（第五十七轮精简）。
+            // 而切个标签页就会触发 —— 反复开 IOHID 会话、重建视图树，白付内存与设备开销（2026-12-01 实测：
+            // 连续两次进指针页只差 +0.3MB，说明改后不再重复读设备）。
             // 数据过期或想强制重读，点旁边的「重新读取板载档位」。
             .onAppear { if model.overview == nil { model.load() } }
 

@@ -308,7 +308,10 @@ private enum HIDPPProbe {
             defer { s.close() }
 
             // 第一个请求同时起「唤醒接收器」的作用：后面的名字读取不必再各自预热。
-            let feat = s.request(0x00, HIDPPDPICommand.getFeature, [0x22, 0x01])
+            // 特性 ID 由常量表推导，不再手写 [0x22, 0x01]（改一处即可，不会漏）。
+            let feat = s.request(0x00, HIDPPDPICommand.getFeature,
+                                 [UInt8(HIDPPDPICommand.featureID >> 8),
+                                  UInt8(HIDPPDPICommand.featureID & 0xFF)])
             // 顺手读真实鼠标型号（0x0005）。用户反馈游戏页只看到 "USB Receiver"，
             // 系统 Product 字段是接收器写死的，真实型号只有这里能拿到。
             if locationID != 0 {

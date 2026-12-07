@@ -15,13 +15,22 @@ REPO = "cpufreestyle/Smoose"
 API = f"https://api.github.com/repos/{REPO}"
 ROOT = "/Users/a1-6/AI Shared/repo/Smoose"   # 绝对路径：launchd 上下文里没有 cwd
 FILES = [
-    "HANDOFF.md", "README.md", "SPEC.md", "Resources/Info.plist", "run_tests.sh",
-    "Sources/HIDPPProtocol.swift", "Sources/LogitechHIDPP.swift", "Sources/Views.swift",
+    "HANDOFF.md", "README.md", "SPEC.md", "Resources/Info.plist", "run_tests.sh", "build.sh", ".gitignore",
+    "Sources/App.swift", "Sources/HIDPPProtocol.swift", "Sources/LogitechHIDPP.swift", "Sources/Views.swift",
     "Sources/Model.swift", "Sources/ScrollEngine.swift",
     "Probe/HIDPPOnboardCopyPaste.swift", "Probe/HIDPPOnboardRead.swift", "Probe/HIDPPDeviceDiag.swift",
+    "Probe/HIDPPNameProbe.swift", "Probe/HIDPPOnboardProbe.swift",
     "scripts/github_api_push.py", "scripts/ax_dump.swift",
 ]
-MESSAGE = "chore: 精简死代码与垃圾（删零引用 isKnown / 撤掉已证伪的直设快捷键入口 / 板载不再每次进页重读设备）"
+# 上一轮清理掉的实验探针：仓库里也要一起删，否则远端仍留着 13 个没人引用的文件。
+DELETES = [
+    "Probe/AXCursorZoomProbe.swift", "Probe/AXHelpProbe.swift", "Probe/AccelReadProbe.swift",
+    "Probe/HIDPPCopyPasteBindProbe.swift", "Probe/HIDPPMacroProbe.swift", "Probe/HIDPPMacroWriteProbe.swift",
+    "Probe/HIDPPMiddleButtonTest.swift", "Probe/HIDPPNameRetryProbe.swift",
+    "Probe/HIDPPNonIdempotentRoundTrip.swift", "Probe/HIDPPOnboardWriteProbe.swift",
+    "Probe/HIDPPReadOnlyProbe.swift", "Probe/HIDPPTiltTest.swift", "Probe/main.swift",
+]
+MESSAGE = "perf: v1.5.6 —— 产物 strip（−53% Mach-O）+ 关窗释放整个 NSWindow + 清剩余死代码与远端废弃探针"
 
 
 def token():
@@ -80,7 +89,8 @@ for f in FILES:
 base_tree = base["tree"]["sha"]
 tree = api("POST", "/git/trees", {
     "base_tree": base_tree,
-    "tree": [{"path": f, "mode": "100644", "type": "blob", "sha": blobs[f]} for f in FILES],
+    "tree": [{"path": f, "mode": "100644", "type": "blob", "sha": blobs[f]} for f in FILES]
+            + [{"path": d, "mode": "100644", "type": "blob", "sha": None} for d in DELETES],
 })
 print("tree", tree["sha"][:10])
 

@@ -12,3 +12,11 @@ docs/backups/
 
 # screencapture 误建的产物：-R 参数缺rect时会写出一个名为 "-" 的文件
 /-
+
+
+# 会话草稿 / 工具产物（截图、粘贴图片缓存），不是项目内容
+/.scratch/
+/.tmp_check/
+/.tmp_verify/
+/.qoder-input-images/
+/work/

@@ -164,12 +164,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         openSettingsWindow()
     }
 
-    /// 点关闭按钮时只隐藏窗口，不销毁 —— 这样下次双击图标还能叫回来。
+    /// 点关闭按钮时先只隐藏窗口（`return false`），**60 秒后**再把窗口连同内容一起放掉。
     ///
-    /// 2026-11-30 内存优化：窗口对象留着，但**内容（SwiftUI 视图树）在关窗 60 秒后拆掉**。
-    /// 实测：开一次设置窗常驻内存 +13.4MB（49.1 → 62.5MB），关窗后**一直不释放**；
-    /// 拆掉内容后能把这 13MB 还回去。延迟 60 秒是为了「关一下又开」时不至于重置
-    /// 标签页 / 展开状态 —— 拆了就重建，所以拖长一点更划算。
+    /// 2026-11-30 内存优化：开一次设置窗常驻内存 +13.4MB（49.1 → 62.5MB），关窗后**一直不释放**，
+    /// 所以关窗后延迟拆内容。延迟 60 秒是为了「关一下又开」时不至于重置标签页 / 展开状态。
+    /// 2026-12-01 补充：只拆 contentView 实测仅回收 ~4MB / ~17MB（NSWindow 本体是大头），
+    /// 于是释放时连窗口一起 close + 置 nil，`openSettingsWindow()` 的创建分支负责重建。
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         sender.orderOut(nil)
         LogitechHIDPP.shared.setSettingsVisible(false)
@@ -192,7 +192,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         contentReleaseTimer?.invalidate()
         contentReleaseTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: false) { [weak self] _ in
             guard let self, let w = self.settingsWindow, !w.isVisible else { return }
+            // ⚠️ 只拆 contentView **不够**：2026-12-01 实测拆完只从 67.1MB 降到 62.8MB（回收 ~4MB），
+            // 而打开设置窗的增量是 ~17MB —— 差的是 **NSWindow 本体**（后备缓冲 + AppKit 窗口状态）
+            // 一直挂在属性上。这里连窗口一起放掉：`isReleasedWhenClosed=false` 且我们不再持有引用，
+            // ARC 会正常回收；下次打开走 openSettingsWindow() 的创建分支重建。
+            // 代价（已知并接受）：窗口位置/大小回到居中默认值 —— 与拆内容一样会重置界面状态。
             w.contentView = nil
+            w.close()
+            self.settingsWindow = nil
             self.contentReleaseTimer = nil
         }
     }
@@ -491,18 +498,5 @@ final class AnchorWindow {
         return NSApp.windows.first(where: { $0.isVisible })
     }
 
-    /// 返回一个可用的锚点 view：优先用主屏上已有的 NSWindow，没有就返回一个 1x1 的隐藏 NSView
-    func ensureAnchorView() -> NSView {
-        if let existing = NSApp.windows.first(where: { $0.isVisible && !$0.title.isEmpty }) {
-            return existing.contentView ?? NSView()
-        }
-        return NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
-    }
-
-    /// 无可见窗口时，直接把 popover 定位到主屏中心（用屏幕坐标系锚点）
-    func mainScreenCenterView() -> NSView {
-        if let v = NSApp.windows.first(where: { $0.isVisible })?.contentView { return v }
-        return NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
-    }
 }
 

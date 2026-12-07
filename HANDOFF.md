@@ -96,6 +96,40 @@
 > 只是左右互换 —— 「有没有触发」类的断言发现不了这种错，必须把约定钉死。
 > 界面里仍保留「方向反了就把两个下拉框对调」的兜底（不同驱动投递的符号方向未必一致）。
 >
+> **2026-12-07 第五十九轮（用户「好了 精简垃圾和内存占用」→ 产物 strip + 剩余死代码 + 关窗释放整个窗口；PASS=128 FAIL=0，已发 v1.5.6）**：
+> **先量后改**：新进程同流程实测 —— 关窗基线 39.4 MB，开指针页 66.5 MB（peak 67.5 MB），
+> 关窗 70 秒后 55.8 MB。`leaks` 报 0（第五十三轮已证常驻路径无无界泄漏），
+> 之前那个 110 MB 是「长命进程 + 反复开合设置窗 + AX 探针串扰」的产物，不是后台在长。
+> **本轮三项改动**：
+> ① **`build.sh` 加 `strip`（必须排在 `codesign` 之前）**：Mach-O 3,012,288 → **1,423,184 字节（−52.7%）**。
+>    实测 `strip -S` 无变化（产物本来没有 DWARF）、`strip -x` 1,455,360、全剥 1,423,184；
+>    先签后 strip 会让签名失效（`invalid Info.plist (plist or signature have been modified)`）——
+>    `H58We` 用「strip 行号 < codesign 行号」钉住顺序，并做了变异验证（挪到后面立刻红）。
+>    签名身份不变（TeamID `6U2DQJ6Z2N`）→ TCC 辅助功能授权的 DR 不变，部署后无需重新授权。
+> ② **又清掉 6 个零引用成员**：`AppDelegate.ensureAnchorView()` / `mainScreenCenterView()`（popover 定位早已改内联）、
+>    `HIDPPOnboardProfile.defaultDPIIndex` / `shiftDPIIndex`（界面只用 `reportRateIndex` / `dpiValues`）、
+>    `HIDPPDPICommand.swID` / `getSensorCount`（与 `getFeature` 同值 0x08 的重复常量）。
+>    顺手把**死常量 `featureID` 变成唯一来源**：`LogitechHIDPP` 里手写的 `[0x22, 0x01]` 改为由 `featureID` 推导。
+>    `H58Wf` 反向守卫「死代码不许复活」——它**先剥行注释再匹配**（第一版没剥，把注释里提到的旧名字误判成复活）。
+> ③ **关窗释放补完（订正第五十一轮的半吊子版本）**：原来只 `contentView = nil`，实测**仅回收 4.1~10.7 MB / 17 MB**，
+>    差的是 **NSWindow 本体** → 改成 `contentView = nil` + `close()` + `settingsWindow = nil`，
+>    下次打开走 `openSettingsWindow()` 的创建分支重建（该分支本来就会 `contentView = makeSettingsContent()`）。
+>    **诚实结论**：footprint **不会回到 39.4 MB 基线**（关窗后停在 55.8 MB），因为 malloc 把已释放页留在 zone 里当脏页，
+>    `Physical footprint` 照算；第二个周期只回收 4.1 MB 也是同一原因。收益是**压住峰值 + 页面可被复用**，不是「关窗即归零」。
+> **垃圾清理**：`docs/backups/` 只留最近一个可回滚包、`dist/` 删 1.5.4 的 zip/json、`Probe/` 21 → 5 个（实验已结束的进废纸篓）、
+> `.tmp_verify/` 里两个常用工具归位 `scripts/`（`github_api_push.py`、`ax_dump.swift`）、撤掉 把会话草稿目录（`.scratch/`、`.tmp_check/`、`.qoder-input-images/`、`work/`）统一加进 `.gitignore`，防止以后误提交截图与工具产物。
+> 澄清一个**假垃圾**：`Scripts/` 与 `scripts/` 在大小写不敏感的 APFS 上是**同一个 inode**，不是重复目录。
+> **本轮新增的环境坑**：宿主 `/tmp` 会被周期清理 —— 上一轮的 harness 日志（`/tmp/h5*.log`）全没了，结果无法引用；
+> 从现在起日志写仓库内 `logs/`（已 gitignore）、`TMPDIR` 也指到仓库内稳定目录（否则 swiftc 报 `couldNotFindTmpDir`，**整段编译断言假红**）。
+> 另：`/bin/printf` 在 macOS **不存在**（是 `/usr/bin/printf`）—— 新守卫第一版误用 `/bin/printf`，
+> 表现为「条件永远不成立」：`H58We` 直接报红，而 `H58Wf` 变成**静默假绿**。教训：**新守卫必须做变异验证**。
+> **验收**：部署 `/Applications/Smoose.app` = **1.5.6 / build 20**，Mach-O `1,423,184` 字节、sha256 `dc398f04…`，
+> `codesign --verify --deep --strict` 通过、TeamID `6U2DQJ6Z2N`；窗口销毁→重建后 AX 导出 111 个节点，
+> 关键内容仍在位（`G502 X LIGHTSPEE`、`当前硬件 DPI：1,600`、倾斜手势 左=`复制 ⌘C` / 右=`粘贴 ⌘V`、`板载档位编辑…`），无崩溃报告。
+> **本轮未做**：指针页仍是设置窗里最重的页（要再压就得到「板载区懒加载 / 折叠时不建视图树」）；
+> strip 后崩溃日志缺本地符号名（要符号化请用未 strip 的构建）；仓库根那张与项目无关的
+> `PICO-Space-Program-2026-开发者交流群二维码.png` **没有擅自删**（不是本项目产物，已报用户决定）。
+>
 > **2026-11-29 第四十七轮（用户「我要编辑 板载g502x 的设置」→「先怎么可以编辑 鼠标中键左右和按压 自定义」→ 板载档位编辑；PASS=120 FAIL=0，未发版）**：
 > 用户要的是**改鼠标自带的板载配置**（左键 / 右键 / 中键等按键的自定义动作），
 > 而不是只在 Smoose 里改滚动曲线。写硬件不能靠猜，所以本轮**先取证再动手**。

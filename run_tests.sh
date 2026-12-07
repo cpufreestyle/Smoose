@@ -2402,6 +2402,9 @@ if [ "$H50MANAGER" != "2" ]; then H50WFAILS="$H50WFAILS H50Wa(枚举样板应只
 /bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'IOHIDDeviceClose(dev, openOptions)' || H50WFAILS="$H50WFAILS H50Wc"
 /bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'scheduleSettingsContentRelease' || H50WFAILS="$H50WFAILS H50Wd"
 /bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'w.contentView = nil' || H50WFAILS="$H50WFAILS H50We"
+# 2026-12-01 实测：只拆 contentView 仅回收 ~4MB（67.1→62.8MB），开窗增量却是 ~17MB ——
+# 剩下的是 NSWindow 本体。所以释放路径必须连窗口一起放掉，这里钉住，别退回半吊子版本。
+/bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'self.settingsWindow = nil' || H50WFAILS="$H50WFAILS H50Wf(释放路径必须连 NSWindow 本体一起放掉)"
 if [ -z "$H50WFAILS" ]; then ok "H50_W 精简与资源释放（枚举统一 / 同 options 关闭 / 关窗释放内容）"; else bad "H50_W$H50WFAILS"; fi
 
 echo "== H52_W: 「直设快捷键」入口必须留在界面之外（2026-11-30 第五十七轮改写）=="
@@ -2450,6 +2453,32 @@ H57WFAILS=""
 /bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'prefs.tiltLeftAction' || H57WFAILS="$H57WFAILS H57Wg"
 /bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'prefs.tiltRightAction' || H57WFAILS="$H57WFAILS H57Wh"
 if [ -z "$H57WFAILS" ]; then ok "H57_W 滚轮倾斜手势（配置 / 引擎判定 / 执行动作 / 界面接线）"; else bad "H57_W 滚轮倾斜手势没接上$H57WFAILS"; fi
+
+echo "== H58_W: 内存释放 + 产物 strip 接线（2026-12-07 第五十八轮）=="
+# 两件事都只有「接线对了才有收益」，一旦改回去不会崩、只是内存/体积悄悄涨回去，所以钉死。
+H58WFAILS=""
+# ① 释放时必须连 NSWindow 本体一起放掉（只拆 contentView 实测仅回收 ~4MB / ~17MB）
+/bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'self.settingsWindow = nil' || H58WFAILS="$H58WFAILS H58Wa"
+/bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'w.close()' || H58WFAILS="$H58WFAILS H58Wb"
+# ② 窗口被放掉后必须能重建：创建分支存在，且复用分支要补回内容
+/bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'if w.contentView == nil {' || H58WFAILS="$H58WFAILS H58Wc"
+/bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'w.contentView = makeSettingsContent()' || H58WFAILS="$H58WFAILS H58Wd"
+# ③ strip 必须在 codesign **之前**：strip 改动机身，先签后 strip 会直接产出无效签名
+SBARE="$(/usr/bin/sed -E 's:^#.*$::' "$ROOT/build.sh")"
+SIDX="$(/usr/bin/printf '%s' "$SBARE" | /usr/bin/grep -n '/usr/bin/strip' | head -1 | /usr/bin/cut -d: -f1)"
+CIDX="$(/usr/bin/printf '%s' "$SBARE" | /usr/bin/grep -n 'codesign --force --sign' | head -1 | /usr/bin/cut -d: -f1)"
+{ [ -n "$SIDX" ] && [ -n "$CIDX" ] && [ "$SIDX" -lt "$CIDX" ]; } || H58WFAILS="$H58WFAILS H58We(strip 不在 codesign 之前)"
+# ④ 死代码不许复活（第五十八轮删掉的零引用成员）。先去掉行注释再查 —— 说明性注释里
+#    会出现这些旧名字，拿原文匹配会把「写在注释里的历史」误判成复活。
+DEADSRC="$(/usr/bin/sed -E 's://.*$::' "$ROOT"/Sources/*.swift)"
+for DEADSYM in ensureAnchorView mainScreenCenterView defaultDPIIndex shiftDPIIndex getSensorCount; do
+  if /usr/bin/printf '%s' "$DEADSRC" | /usr/bin/grep -q "\b$DEADSYM\b"; then
+    H58WFAILS="$H58WFAILS H58Wf($DEADSYM 复活)"
+  fi
+done
+# ⑤ 特性 ID 不再手写字节（单一来源）
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'HIDPPDPICommand.featureID >> 8' || H58WFAILS="$H58WFAILS H58Wg"
+if [ -z "$H58WFAILS" ]; then ok "H58_W 关窗释放整个窗口 / 重建路径 / strip 先于签名 / 死代码不复活"; else bad "H58_W 内存与产物精简没接上$H58WFAILS"; fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
 # 背景（用户 2026-11-06 反馈「鼠标静置后再动起步发黏、慢慢恢复正常」）：

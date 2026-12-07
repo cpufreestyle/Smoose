@@ -20,8 +20,8 @@ import Foundation
 
 public enum HIDPPDPICommand {
     public static let featureID: UInt16 = 0x2201
-    public static let swID: UInt8 = 0x08
-    public static let getSensorCount: UInt8 = 0x08
+    // 注：0x08 这个功能号在不同文档里叫 swID / getSensorCount，是同一个东西，
+    // 这里只保留实际用到的名字（曾同时预留两个同值常量，全是死代码）。
     public static let getSensorDPIList: UInt8 = 0x18
     public static let getSensorDPI: UInt8 = 0x28
     public static let setSensorDPI: UInt8 = 0x38
@@ -525,8 +525,8 @@ public struct HIDPPOnboardProfile: Equatable {
     }
 
     public var reportRateIndex: UInt8 { raw.count > 0 ? raw[0] : 0 }
-    public var defaultDPIIndex: UInt8 { raw.count > 1 ? raw[1] : 0 }
-    public var shiftDPIIndex: UInt8 { raw.count > 2 ? raw[2] : 0 }
+    // 注：raw[1]/raw[2] 是「默认 DPI 档位 / Shift DPI 档位」的下标。本版界面只显示 DPI 值本身，
+    // 没有读这两个下标，所以不预留同名访问器（死代码不靠断言续命）。要用时按偏移重新加。
     public var dpiValues: [Int] {
         (0..<5).compactMap { i in
             let off = 3 + i * 2

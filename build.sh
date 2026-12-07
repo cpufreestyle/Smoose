@@ -44,6 +44,14 @@ cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
   "$ROOT"/Sources/TouchEvents.c
 
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
+
+# 发布产物剥离符号表：实测 Mach-O 3,012,288 → 1,426,544 字节（−53%），zip 随之变小。
+# ⚠️ 必须放在 codesign **之前**：strip 会改动 Mach-O，已有签名立刻失效。
+# 代价：崩溃日志里没有本地函数符号名（Swift 运行时元数据在 __TEXT 里，不受影响，
+# 类型名与调用栈地址仍在；需要符号化时用未 strip 的 build 产物）。
+/bin/echo "→ stripping symbols"
+/usr/bin/strip "$APP/Contents/MacOS/$NAME" || /bin/echo "⚠️ strip 失败，继续（产物只是偏大）" >&2
+
 # 用 Apple Development 证书签名，DR 绑定证书而非 cdhash，
 # 这样重新编译后 TCC 的辅助功能授权不会失效（ad-hoc 签名每次 cdhash 都会变）。
 # 签名身份走环境变量，不写死个人证书 —— 换机器 / 换账号时只 export 一下即可，
