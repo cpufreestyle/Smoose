@@ -126,7 +126,11 @@
 > **「照仓库克隆构建的 App」≠「线上安装包」**。已把 FILES 改成 glob 自动生成（Sources/Tests/scripts/Probe 全量，39 个文件），
 > 并加了自检：拉远端 tree 的 blob hash 与本地逐个比对，把「本地已改但不在 FILES 里」的文件**打印出来**（SPEC §68.6）。
 > **交付**：harness **PASS=129 FAIL=0**（新增 H59_W 五条，已做变异验证）；部署 `/Applications/Smoose.app` = **1.5.7 / build 21**，
-> Mach-O `1,423,824`、签名有效（TeamID `6U2DQJ6Z2N`）；GitHub `main` 与线上 **v1.5.7** 见本轮末尾补记。
+> Mach-O `1,423,824`、签名有效（TeamID `6U2DQJ6Z2N`），与线上 zip 内的 Mach-O **逐字节一致**（sha256 前缀 `4e63a327`）。
+> 线上 **v1.5.7**：asset `Smoose-1.5.7.zip` 1,122,675 字节、sha256 `4f50e00a…d1fb36bc`；GitHub `main` → `1046a4253d`，
+> 推送后做了全仓 hash 比对：**本地与远端所有已跟踪文件一致**（远端 Sources/ 22 个、Probe/ 5 个）。
+> 推送时又踩两个小坑（都写进脚本注释）：① `DELETES` 里的路径若远端已不存在，整棵 tree 会被 GitHub 判 **422** → 改成只发实际存在的删除项；
+> ② 脚本 stdout 重定向到文件是**块缓冲**，中途 `tail` 看到 0 字节不代表卡死，别急着重开任务。
 >
 > **2026-12-07 第五十九轮（用户「好了 精简垃圾和内存占用」→ 产物 strip + 剩余死代码 + 关窗释放整个窗口；PASS=128 FAIL=0，已发 v1.5.6）**：
 > **先量后改**：新进程同流程实测 —— 关窗基线 39.4 MB，开指针页 66.5 MB（peak 67.5 MB），

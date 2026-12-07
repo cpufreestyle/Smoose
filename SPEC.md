@@ -2646,3 +2646,7 @@ if force { retireHIDClient(); hidClient = IOHIDEventSystemClientCreateSimpleClie
 - **strip 会牺牲崩溃可读性**：发布可以 strip，但必须留未 strip 副本，否则崩溃报告里
   自己的帧全是 `?`。
 - **手写文件清单一定会漏**：同步/发布脚本要能自检「还有什么是本地改了、远端没有的」。
+- **删除列表要幂等**：对远端已不存在的路径发 `sha: null`，GitHub 会让整棵 tree 返回 **422**
+  （第二次推送就因此失败）→ 先按远端 tree 过滤再提交。
+- **重定向的 stdout 是块缓冲**：脚本跑一半时 `tail` 日志会看到 0 字节，这不是卡死；
+  要么 `python3 -u`，要么等进程退出。
