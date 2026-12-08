@@ -581,6 +581,9 @@ public final class LogitechHIDPP: ObservableObject {
     private var probing = false
     private var probeGeneration = 0
     private var probeInfo: HIDPPProbeInfo?
+    /// 当前探测到的 DPI 能力（0x2201）。板载 DPI 编辑**必须**拿它校验：
+    /// 读不到就拒绝写入 —— 板载是写进闪存的，不像输入框可以撤销。
+    public var dpiCapability: HIDPPDPIList? { probeInfo?.capability }
 
     // 自动同步：窗口 + 本页都可见才开连接。刻意**不看 App 是否前台**——
     // 硬件 DPI 快捷键恰恰是在 Smoose 不是前台时按的，失活就停等于永远同步不上。
@@ -1182,8 +1185,11 @@ final class OnboardProfilesModel: ObservableObject {
     private var drafts: [Int: HIDPPOnboardProfile] = [:]
     /// 从设备读到的原始字节（用来判断「改了但还没写进去」）。
     private var originals: [Int: [UInt8]] = [:]
-    /// 当前档位里「改了但还没写进鼠标」的按键数量。
+    /// 当前档位里「改了但还没写进鼠标」的改动数量（按键 + DPI 档位 + 名字）。
     @Published private(set) var pendingChangeCount = 0
+    /// 只在「草稿换了来源」时自增：切档位 / 重新读取 / 写回后刷新。
+    /// 界面用它决定何时重新灌输入框的值 —— 直接监听草稿内容会把用户**正在输入**的文本覆盖掉。
+    @Published private(set) var draftGeneration = 0
 
     /// 读取板载内存（后台线程，不卡界面）。
     func load() {
@@ -1368,6 +1374,43 @@ final class OnboardProfilesModel: ObservableObject {
         refreshPending()
     }
 
+    /// 改草稿里第 index 个 DPI 档位。**先校验再写草稿**，非法值直接返回原因，
+    /// 让界面能当场说明，而不是等「写入到鼠标」时才失败。
+    /// - Returns: nil = 已接受；非 nil = 被拒绝的原因。
+    @discardableResult
+    func setDraftDPI(_ value: Int, at index: Int) -> String? {
+        guard var current = drafts[selectedSector] ?? draft else {
+            return "还没读到板载档位"
+        }
+        switch HIDPPOnboardProfile.judgeDPI(value, capability: LogitechHIDPP.shared.dpiCapability) {
+        case .reject(let why):
+            return why
+        case .write(let v):
+            guard current.setDPI(index: index, value: v) else { return "DPI 槽位 \(index + 1) 不存在" }
+            drafts[selectedSector] = current
+            draft = current
+            refreshPending()
+            return nil
+        }
+    }
+
+    /// 改草稿里的档位名字。同样先校验。
+    /// - Returns: nil = 已接受；非 nil = 拒绝原因。
+    @discardableResult
+    func setDraftName(_ text: String) -> String? {
+        guard var current = drafts[selectedSector] ?? draft else { return "还没读到板载档位" }
+        switch HIDPPOnboardProfile.judgeName(text) {
+        case .reject(let why):
+            return why
+        case .write(let name):
+            guard current.setName(name) else { return "扇区太短，写不下名字区" }
+            drafts[selectedSector] = current
+            draft = current
+            refreshPending()
+            return nil
+        }
+    }
+
     /// 重算「改了但还没写进鼠标」的按键数，并把提示写进状态行。
     ///
     /// 这一条是 2026-11-29 用户反馈「复制不成功」时补的：
@@ -1387,6 +1430,11 @@ final class OnboardProfilesModel: ObservableObject {
                 let b = index < before.gbuttons.count ? before.gbuttons[index] : nil
                 if a != b { count += 1 }
             }
+            // DPI 档位与名字也在同一个扇区里，必须一起算进「还没写进鼠标」，
+            // 否则会重犯 2026-11-29 那个「改了却没写」的误会。
+            for slot in 0..<HIDPPOnboardProfile.dpiSlotCount
+            where edited.dpi(at: slot) != before.dpi(at: slot) { count += 1 }
+            if edited.name != before.name { count += 1 }
         }
         pendingChangeCount = count
         if count > 0 {
@@ -1504,6 +1552,7 @@ final class OnboardProfilesModel: ObservableObject {
 
     private func refreshDraft() {
         draft = drafts[selectedSector]
+        draftGeneration += 1
     }
 
     /// 备份原始字节：写到 App 的支持目录（只写一次同名文件，不覆盖）。

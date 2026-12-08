@@ -2118,6 +2118,91 @@ require(h57State.scrollConfigSnapshot.tiltLeftAction == ButtonAction.copy.rawVal
 require(h57State.scrollConfigSnapshot.tiltRightAction == ButtonAction.paste.rawValue,
         "H57m 配置快照必须包含右倾动作（否则改了不生效）")
 
+// ---- H61 板载档位：DPI 与名字编辑（2026-12-08 第六十二轮，真机夹具）----
+let h61 = HIDPPOnboardProfile(raw: h46Bytes, buttonCount: 11)
+require(h61.dpi(at: 0) == 100 && h61.dpi(at: 1) == 1600 && h61.dpi(at: 2) == 0,
+        "H61a 必须能逐槽读出 DPI")
+require(h61.dpi(at: 5) == nil && h61.dpi(at: -1) == nil,
+        "H61b 槽位越界要返回 nil（不能崩、不能瞎给 0）")
+var h61e = h61
+require(h61e.setDPI(index: 1, value: 800), "H61c 改第二档 DPI 应成功")
+// 槽 0 在偏移 3–4（出厂 64 00 = 100），槽 1 在 5–6 → 800 = 0x0320 小端即 20 03
+require(h61e.raw[5] == 0x20 && h61e.raw[6] == 0x03,
+        "H61d DPI 必须小端写入（槽 1 在偏移 5–6，800 = 20 03）")
+require(h61e.dpiValues == [100, 800, 0, 0, 0], "H61e 改完 DPI 列表要对")
+var h61diff = 0
+for i in 0..<255 where h61e.raw[i] != h46Bytes[i] { h61diff += 1 }
+require(h61diff == 2, "H61f 改一个 DPI 只能动那 2 字节，其余必须原样")
+h61e.refreshChecksum()
+require(h61e.checksumValid, "H61g 改完 DPI 后 CRC 必须自洽（否则设备会拒绝）")
+require(h61e.setDPI(index: 1, value: 1600), "H61h 改回原值应成功")
+h61e.refreshChecksum()
+require(h61e.raw == h46Bytes, "H61i DPI 改回来必须逐字节回到原样（含 CRC）")
+require(!h61e.setDPI(index: 5, value: 800) && !h61e.setDPI(index: -1, value: 800),
+        "H61j 槽位越界写入必须拒绝")
+require(!h61e.setDPI(index: 0, value: 70000) && !h61e.setDPI(index: 0, value: -1),
+        "H61k 超出 u16 编码范围 / 负数必须拒绝")
+
+var h61n = h61
+require(h61n.setName("WORK"), "H61l 改档位名应成功")
+require(h61n.name == "WORK", "H61m 名字必须能原样解析回来")
+require(Array(h61n.raw[160..<168]) == [0x57, 0, 0x4f, 0, 0x52, 0, 0x4b, 0],
+        "H61n 名字必须 UTF-16LE 写入（W O R K）")
+require(h61n.raw[168...207].allSatisfy { $0 == 0 },
+        "H61o 名字区剩余部分必须填 0 —— 真机夹具里出厂就是这么补的")
+var h61nd = 0
+for i in 0..<255 where h61n.raw[i] != h46Bytes[i] { h61nd += 1 }
+require(h61nd <= 48, "H61p 改名字只能动名字区那 48 字节")
+h61n.refreshChecksum()
+require(h61n.checksumValid, "H61q 改名字后 CRC 必须自洽")
+require(h61n.setName("PROFILE_NAME_DEFAULT"), "H61r 改回出厂名应成功")
+h61n.refreshChecksum()
+require(h61n.raw == h46Bytes, "H61s 名字改回来必须逐字节一致（含 CRC）")
+
+let h61cap = HIDPPDPIList(sensorIndex: 0, values: [100, 25600], step: 50)
+require(HIDPPOnboardProfile.judgeDPI(0, capability: h61cap) == .write(0),
+        "H61t 0 = 关掉这一档（出厂未用档位就是 0），必须放行")
+if case .reject = HIDPPOnboardProfile.judgeDPI(1600, capability: nil) {} else {
+    require(false, "H61u 读不到设备 DPI 能力时必须**拒绝写入**，不能猜范围")
+}
+require(HIDPPOnboardProfile.judgeDPI(1600, capability: h61cap) == .write(1600),
+        "H61v 范围内且步长对齐 → 放行")
+if case .reject(let why) = HIDPPOnboardProfile.judgeDPI(50, capability: h61cap) {
+    require(why.contains("超出设备 DPI 范围 100–25600"), "H61w 低于下限要说明范围")
+} else { require(false, "H61x 低于下限必须拒绝") }
+if case .reject(let why) = HIDPPOnboardProfile.judgeDPI(30000, capability: h61cap) {
+    require(why.contains("超出设备 DPI 范围"), "H61y 高于上限要拒绝")
+} else { require(false, "H61z 高于上限必须拒绝") }
+if case .reject(let why) = HIDPPOnboardProfile.judgeDPI(1613, capability: h61cap) {
+    require(why.contains("步长 50") && why.contains("1600"),
+            "H62a 步长不对时要说明并给出最近可用值（1613 → 1600）")
+} else { require(false, "H62b 步长不对必须拒绝") }
+if case .reject = HIDPPOnboardProfile.judgeDPI(70000, capability: h61cap) {} else {
+    require(false, "H62c 超出 u16 编码范围必须拒绝（不能静默截断）")
+}
+
+if case .write(let n) = HIDPPOnboardProfile.judgeName("  WORK  ") {
+    require(n == "WORK", "H62d 首尾空白要裁掉")
+} else { require(false, "H62e 正常名字必须放行") }
+if case .reject = HIDPPOnboardProfile.judgeName("   ") {} else {
+    require(false, "H62f 全空白必须拒绝 —— 出厂没有空名字的档位")
+}
+if case .reject = HIDPPOnboardProfile.judgeName(String(repeating: "A", count: 24)) {} else {
+    require(false, "H62g 24 个 UTF-16 单位放不下（名字区 48 字节要留终止符位置）")
+}
+if case .write = HIDPPOnboardProfile.judgeName(String(repeating: "A", count: 23)) {} else {
+    require(false, "H62h 23 个单位应当正好能写")
+}
+if case .reject = HIDPPOnboardProfile.judgeName(String(repeating: "\u{1F600}", count: 12)) {} else {
+    require(false, "H62i 表情符号是代理对（2 单位/个），12 个 = 24 单位必须拒绝")
+}
+if case .reject = HIDPPOnboardProfile.judgeName("A\tB") {} else {
+    require(false, "H62j 控制字符（制表符）必须拒绝")
+}
+if case .write = HIDPPOnboardProfile.judgeName("工作档") {} else {
+    require(false, "H62k BMP 内中文名放行（能否正确显示由下一次真机写入验证）")
+}
+
 if failures == 0 { print("H-OK") } else { exit(1) }
 HSWIFT
 if "$SWIFTC" $SMOOSE_SWIFT_EXTRA -Onone -sdk "$SDK" -target arm64-apple-macos14.0 -I Sources -o "$WORK/h" \
@@ -2549,6 +2634,22 @@ fi
 # 纯逻辑侧：负时间差（时钟回拨）必须被排除，否则会被当成「刚退出过」而误弹窗
 /bin/echo "$(cat "$ROOT/Sources/Model.swift")" | /usr/bin/grep -q 'sinceQuit >= 0' || H60WFAILS="$H60WFAILS H60Wf"
 if [ -z "$H60WFAILS" ]; then ok "H60_W 冷启动走判定 / 主动退出只在菜单退出处记 / 双击 reopen 弹窗未被破坏"; else bad "H60_W 开机静默启动没接上$H60WFAILS"; fi
+
+echo "== H61_W: 板载 DPI / 名字编辑接线（2026-12-08 第六十二轮）=="
+H61WFAILS=""
+# 界面必须真的调了带校验的入口（而不是直接改 raw）
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'model.setDraftDPI(' || H61WFAILS="$H61WFAILS H61Wa"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'model.setDraftName(' || H61WFAILS="$H61WFAILS H61Wb"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q '.onChange(of: model.draftGeneration)' || H61WFAILS="$H61WFAILS H61Wc"
+# 模型必须先校验再写草稿，且校验依据是**设备回报的能力**，不是硬编码范围
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'HIDPPOnboardProfile.judgeDPI(value, capability: LogitechHIDPP.shared.dpiCapability)' || H61WFAILS="$H61WFAILS H61Wd"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'HIDPPOnboardProfile.judgeName(text)' || H61WFAILS="$H61WFAILS H61We"
+# 关键：DPI / 名字必须算进「还没写进鼠标」的计数，否则会重犯 2026-11-29 那个误会
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'edited.dpi(at: slot) != before.dpi(at: slot)' || H61WFAILS="$H61WFAILS H61Wf(DPI 未计入待写入)"
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'if edited.name != before.name { count += 1 }' || H61WFAILS="$H61WFAILS H61Wg(名字未计入待写入)"
+# 草稿来源变化要能让界面重新灌值
+/bin/echo "$(cat "$ROOT/Sources/LogitechHIDPP.swift")" | /usr/bin/grep -q 'draftGeneration += 1' || H61WFAILS="$H61WFAILS H61Wh"
+if [ -z "$H61WFAILS" ]; then ok "H61_W DPI/名字编辑走校验 / 计入待写入提示 / 草稿换代能重灌输入框"; else bad "H61_W 板载 DPI/名字编辑没接上$H61WFAILS"; fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
 # 背景（用户 2026-11-06 反馈「鼠标静置后再动起步发黏、慢慢恢复正常」）：

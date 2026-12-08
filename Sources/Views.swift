@@ -2084,6 +2084,13 @@ struct ScrollCurvePreview: View {
 struct OnboardProfilesView: View {
     @ObservedObject private var model = OnboardProfilesModel.shared
 
+    /// 档位名 / DPI 档位的**本地输入缓冲**：不直接绑草稿，否则用户输到一半
+    /// （比如想打 1600，先打 "1"、"16"）会因为「暂时非法」被弹回旧值，根本改不了。
+    /// 校验只负责「合法就同步进草稿」，输入框本身始终显示用户打的东西。
+    @State private var nameEdit = ""
+    @State private var dpiEdits = Array(repeating: "", count: 5)
+    @State private var editHint: String?
+
     /// 按键槽位的默认身份（按本机出厂配置反推：出厂时这些槽位分别是什么键）。
     private static let slotNames: [String] = [
         "按键 1", "按键 2", "按键 3", "按键 4", "按键 5", "按键 6",
@@ -2143,6 +2150,36 @@ struct OnboardProfilesView: View {
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                // 档位名 / DPI 档位编辑（同一个扇区，写法和按键一样：改草稿 → 点「写入到鼠标」）
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text("档位名：").font(.system(size: 10)).foregroundStyle(.secondary)
+                        TextField("例如 WORK", text: $nameEdit)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11))
+                            .frame(maxWidth: 150)
+                            .onChange(of: nameEdit) { _, _ in commitName() }
+                    }
+                    HStack(spacing: 4) {
+                        Text("DPI 档位：").font(.system(size: 10)).foregroundStyle(.secondary)
+                        ForEach(0..<5, id: \.self) { i in
+                            TextField("档\(i + 1)", text: $dpiEdits[i])
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11))
+                                .frame(width: 52)
+                                .onChange(of: dpiEdits[i]) { _, _ in commitDPI(i) }
+                        }
+                    }
+                    if let hint = editHint {
+                        Text("⚠️ \(hint)").font(.system(size: 10)).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("填 0 = 关掉这一档（出厂未用的档位就是 0）。范围与步长来自鼠标自己回报的 0x2201 能力，读不到时不允许写 —— 写进鼠标不是能撤销的输入框。报告率那个字节本机没有可靠映射表，本版不提供编辑。")
+                        .font(.system(size: 9)).foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .onAppear { seedEdits() }
+                .onChange(of: model.draftGeneration) { _, _ in seedEdits() }
                 // 宏输入：填一串键（例如 135790），再在某个按键的「改为」菜单里选「使用上面输入的宏」
                 HStack(spacing: 6) {
                     Text("宏：").font(.system(size: 10)).foregroundStyle(.secondary)
@@ -2295,5 +2332,34 @@ struct OnboardProfilesView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    // MARK: - 档位名 / DPI 输入
+
+    /// 草稿换了来源（切档位 / 重新读取 / 写回）时，把本地输入框重新灌值。
+    private func seedEdits() {
+        nameEdit = model.draft?.name ?? ""
+        let values = model.draft?.dpiValues ?? []
+        dpiEdits = (0..<5).map { $0 < values.count ? String(values[$0]) : "" }
+        editHint = nil
+    }
+
+    /// 合法就同步进草稿；非法只提示，**不动输入框**（否则没法继续打）。
+    private func commitDPI(_ index: Int) {
+        let text = dpiEdits[index].trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { editHint = nil; return }
+        guard let value = Int(text) else {
+            editHint = "DPI 档 \(index + 1)：要填整数"
+            return
+        }
+        if let why = model.setDraftDPI(value, at: index) {
+            editHint = "DPI 档 \(index + 1)：\(why)"
+        } else {
+            editHint = nil
+        }
+    }
+
+    private func commitName() {
+        editHint = model.setDraftName(nameEdit).map { "档位名：\($0)" }
     }
 }

@@ -528,15 +528,11 @@ public struct HIDPPOnboardProfile: Equatable {
     // 注：raw[1]/raw[2] 是「默认 DPI 档位 / Shift DPI 档位」的下标。本版界面只显示 DPI 值本身，
     // 没有读这两个下标，所以不预留同名访问器（死代码不靠断言续命）。要用时按偏移重新加。
     public var dpiValues: [Int] {
-        (0..<5).compactMap { i in
-            let off = 3 + i * 2
-            guard off + 2 <= raw.count else { return nil }
-            return Int(raw[off]) | (Int(raw[off + 1]) << 8)
-        }
+        (0..<Self.dpiSlotCount).compactMap { dpi(at: $0) }
     }
     public var name: String {
-        guard raw.count >= 208 else { return "" }
-        let slice = Array(raw[160..<208])
+        guard raw.count >= Self.nameOffset + Self.nameLength else { return "" }
+        let slice = Array(raw[Self.nameOffset..<(Self.nameOffset + Self.nameLength)])
         let text = String(data: Data(slice), encoding: .utf16LittleEndian) ?? ""
         return text.replacingOccurrences(of: "\u{0}", with: "")
             .replacingOccurrences(of: "\u{ffff}", with: "")
@@ -558,6 +554,88 @@ public struct HIDPPOnboardProfile: Equatable {
         let bytes = action.bytes
         for i in 0..<4 { raw[off + i] = bytes[i] }
         gbuttons[index] = action
+    }
+
+    /// 板载 DPI 槽数量（真机夹具：raw[3..<13] = 5 × u16 小端）。
+    public static let dpiSlotCount = 5
+    /// 名字区偏移与长度（真机夹具：UTF-16LE，未用部分填 0x0000）。
+    public static let nameOffset = 160
+    public static let nameLength = 48
+
+    /// 该扇区里第 index 个 DPI 档位的值（0 = 出厂表示「这一档没启用」）。
+    public func dpi(at index: Int) -> Int? {
+        guard index >= 0, index < Self.dpiSlotCount else { return nil }
+        let off = 3 + index * 2
+        guard off + 2 <= raw.count else { return nil }
+        return Int(raw[off]) | (Int(raw[off + 1]) << 8)
+    }
+
+    /// 改第 index 个 DPI 档位（只动那 2 字节）。调用前先用 `judgeDPI` 校验。
+    @discardableResult
+    public mutating func setDPI(index: Int, value: Int) -> Bool {
+        guard index >= 0, index < Self.dpiSlotCount else { return false }
+        let off = 3 + index * 2
+        guard off + 2 <= raw.count, value >= 0, value <= 0xFFFF else { return false }
+        raw[off] = UInt8(value & 0xFF)
+        raw[off + 1] = UInt8((value >> 8) & 0xFF)
+        return true
+    }
+
+    /// 改档位名字（UTF-16LE + 0x0000 补齐；至少留一个终止符的位置）。
+    /// 调用前先用 `judgeName` 校验。
+    @discardableResult
+    public mutating func setName(_ text: String) -> Bool {
+        guard raw.count >= Self.nameOffset + Self.nameLength else { return false }
+        var bytes = [UInt8](repeating: 0, count: Self.nameLength)
+        if let data = text.data(using: .utf16LittleEndian) {
+            // 必须是偶数字节（UTF-16 单位），且留 2 字节终止符，别把字符截一半。
+            let take = min(data.count & ~1, Self.nameLength - 2)
+            for i in 0..<take { bytes[i] = data[i] }
+        }
+        for i in 0..<Self.nameLength { raw[Self.nameOffset + i] = bytes[i] }
+        return true
+    }
+
+    /// 校验一个 DPI 值能否写进板载。**没有设备能力数据时一律拒绝** ——
+    /// 板载写进鼠标不是能撤销的输入框，不知道范围就不该猜着写。
+    public enum DPIVerdict: Equatable {
+        case write(Int)       // 可以写（value 0 = 清掉这一档）
+        case reject(String)
+    }
+
+    public static func judgeDPI(_ value: Int, capability: HIDPPDPIList?) -> DPIVerdict {
+        guard value >= 0 else { return .reject("DPI 不能是负数") }
+        guard value <= 0xFFFF else { return .reject("\(value) 超出板载能存的范围（≤ 65535）") }
+        if value == 0 { return .write(0) }        // 出厂就是用 0 表示「这一档未启用」
+        guard let c = capability, !c.values.isEmpty else {
+            return .reject("还没读到设备的 DPI 能力（0x2201），不知道允许的范围，先别写进鼠标")
+        }
+        let lo = c.min, hi = c.max
+        guard value >= lo, value <= hi else {
+            return .reject("超出设备 DPI 范围 \(lo)–\(hi)")
+        }
+        if let step = c.step, step > 1, (value - lo) % step != 0 {
+            let nearest = lo + ((value - lo + step / 2) / step) * step
+            return .reject("不是步长 \(step) 的整数倍（最近可用：\(min(nearest, hi))）")
+        }
+        return .write(value)
+    }
+
+    /// 校验档位名。**留一个 UTF-16 终止符位置**，所以最多 23 个 UTF-16 单位。
+    public enum NameVerdict: Equatable {
+        case write(String)
+        case reject(String)
+    }
+
+    public static func judgeName(_ text: String) -> NameVerdict {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .reject("档位名不能为空（出厂没有空名字）") }
+        let units = Array(trimmed.utf16).count
+        guard units <= 23 else { return .reject("名字太长：\(units) 个 UTF-16 单位，上限 23") }
+        guard !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return .reject("名字里不能有控制字符（制表符 / 换行等）")
+        }
+        return .write(trimmed)
     }
 
     /// 重新计算 CRC 并写回末尾两字节（**写扇区前必须做**）。

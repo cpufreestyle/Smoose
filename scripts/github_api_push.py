@@ -38,7 +38,7 @@ DELETES = [
     "Probe/HIDPPNonIdempotentRoundTrip.swift", "Probe/HIDPPOnboardWriteProbe.swift",
     "Probe/HIDPPReadOnlyProbe.swift", "Probe/HIDPPTiltTest.swift", "Probe/main.swift",
 ]
-MESSAGE = "feat: v1.5.8 —— 登录自启改为静默启动（双击图标仍弹设置窗）；冷启动判定纯函数化 + 十条单测"
+MESSAGE = "feat: v1.5.9 —— 板载档位可编辑 DPI 档位值与名字（校验取自 0x2201 能力，计入待写入提示）"
 
 
 def token():
