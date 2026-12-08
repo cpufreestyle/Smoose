@@ -686,3 +686,57 @@ enum HealthStatus {
         """
     }
 }
+
+// MARK: - 开机自启时的启动表现（2026-12-08 第六十一轮）
+
+/// 冷启动时**是否立刻弹出设置窗口**。
+///
+/// 背景：登录项（`SMAppService`）自启和「用户双击图标」在 IOKit/LaunchServices 层面
+/// 区分不出可靠信号 —— 第四十轮曾试过 `NSApp.isActive`，纯 AppKit 入口下恒 false，
+/// 结果窗口反而永远打不开。所以这里用两个**可解释的代理信号**：
+///
+///  1. `systemUptime`（距开机秒数）小于阈值 ⇒ 判定为登录自启 → 静默进菜单栏；
+///  2. 但「距上次用户在菜单里点退出」很近时，说明是他自己关掉了又重开 → 照常弹窗。
+///
+/// 判错是**可自救**的：App 已经在运行时，双击图标走 `kAEReopen`（'rapp'）监听
+/// （`registerReopenEntry`），窗口一定弹出来 —— 这条路径本函数管不着，也不该管。
+enum LaunchPresentation {
+    /// 距开机多少秒内启动算「登录项自启」。给足余量：FileVault + 慢启动也可能 2 分钟。
+    static let loginWindowSeconds = 180.0
+    /// 用户主动退出后多少秒内再启动，算「他自己重开」而不是自启。
+    static let manualRelaunchSeconds = 600.0
+
+    /// - Parameters:
+    ///   - systemUptime: 距开机秒数（`ProcessInfo.processInfo.systemUptime`）
+    ///   - secondsSinceUserQuit: 距上次「菜单里点退出」的秒数；nil = 从未记录
+    /// - Returns: 冷启动是否要打开设置窗口
+    static func opensWindowOnLaunch(systemUptime: Double,
+                                    secondsSinceUserQuit: Double?) -> Bool {
+        if let sinceQuit = secondsSinceUserQuit, sinceQuit >= 0,
+           sinceQuit < manualRelaunchSeconds {
+            return true   // 刚被用户自己退出过 → 这是手动重开
+        }
+        return systemUptime >= loginWindowSeconds
+    }
+}
+
+/// 「用户主动退出」的时间戳存取。
+///
+/// ⚠️ 只在**用户从菜单点「退出」**时写。不能放进 `applicationWillTerminate` ——
+/// 关机 / 注销也会触发它，那样每次开机都会被误判成「用户刚重开」，弹窗照旧。
+enum LaunchIntentStore {
+    static let lastUserQuitKey = "smoose.lastUserQuitAt"
+
+    static func markUserQuit(now: TimeInterval = Date().timeIntervalSince1970,
+                             defaults: UserDefaults = .standard) {
+        defaults.set(now, forKey: lastUserQuitKey)
+    }
+
+    /// 距上次主动退出的秒数；从未记录（或值不合理）返回 nil。
+    static func secondsSinceUserQuit(now: TimeInterval = Date().timeIntervalSince1970,
+                                     defaults: UserDefaults = .standard) -> Double? {
+        let stored = defaults.double(forKey: lastUserQuitKey)
+        guard stored > 0 else { return nil }
+        return now - stored
+    }
+}

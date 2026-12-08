@@ -226,6 +226,10 @@ struct MenuBarPanel: View {
                 alert.addButton(withTitle: "取消")
                 NSApp.activate(ignoringOtherApps: true)
                 if alert.runModal() == .alertFirstButtonReturn {
+                    // 记下「用户自己退出的」时间戳：下次冷启动若距此很近，说明是他
+                    // 手动重开 → 照常弹设置窗，而不是被当成开机自启静默进菜单栏。
+                    // 只在这一处写；applicationWillTerminate（关机/注销也会触发）不写。
+                    LaunchIntentStore.markUserQuit()
                     NSApp.terminate(nil)
                 }
             }

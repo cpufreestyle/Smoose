@@ -38,7 +38,7 @@ DELETES = [
     "Probe/HIDPPNonIdempotentRoundTrip.swift", "Probe/HIDPPOnboardWriteProbe.swift",
     "Probe/HIDPPReadOnlyProbe.swift", "Probe/HIDPPTiltTest.swift", "Probe/main.swift",
 ]
-MESSAGE = "fix: v1.5.7 —— 修复指针 event client 提前 dealloc 导致的 os_unfair_lock 崩溃；推送清单改自动生成 + 漂移自检"
+MESSAGE = "feat: v1.5.8 —— 登录自启改为静默启动（双击图标仍弹设置窗）；冷启动判定纯函数化 + 十条单测"
 
 
 def token():

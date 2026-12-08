@@ -2650,3 +2650,63 @@ if force { retireHIDClient(); hidClient = IOHIDEventSystemClientCreateSimpleClie
   （第二次推送就因此失败）→ 先按远端 tree 过滤再提交。
 - **重定向的 stdout 是块缓冲**：脚本跑一半时 `tail` 日志会看到 0 字节，这不是卡死；
   要么 `python3 -u`，要么等进程退出。
+
+## 69. 开机自启静默启动（2026-12-08 第六十一轮 · v1.5.8）
+
+### 69.1 需求与现状
+
+用户只说了「开机启动」二字。实测现状：**开机启动早就开着** —— 系统登录项里有
+`Smoose → /Applications/Smoose.app, Application`（App 自己用 `SMAppService.mainApp.register()` 注册，
+偏好里 `launchAtLogin=True`）。真正的问题是副作用：
+
+> 冷启动（`App.swift:openSettingsWindowOnLaunch`）**无条件**弹设置窗，
+> 原注释写的是「登录时也弹窗是可接受的小代价」—— 那是当年为了保「双击桌面图标必须弹窗」做的取舍。
+> 实测：`open /Applications/Smoose.app` 后窗口数 = 1。也就是说每次开机都会甩一个 900×450 的窗到用户脸上。
+
+### 69.2 为什么不用 `NSApp.isActive` 判定
+
+第四十轮试过：纯 AppKit 入口 + `LSUIElement` 下 `isActive` **恒 false**（App 从不自己 activate），
+用它做门禁的结果是「窗口永远打不开」，比弹窗更糟。LaunchServices 层面也没有可靠信号区分
+「登录项启动」与「双击启动」—— 两者最终都由 launchd 以 `application.<bundleid>.<serial>` 起进程。
+
+### 69.3 采用的判据（两个可解释、可注入时间的代理信号）
+
+```swift
+LaunchPresentation.opensWindowOnLaunch(systemUptime:, secondsSinceUserQuit:)
+  1. 距上次「用户从菜单点退出」< 600 秒        → 弹窗（这是他手动重开）
+  2. 否则 systemUptime >= 180 秒               → 弹窗（开机很久之后启动 = 用户主动）
+  3. 否则                                      → 静默（刚开机 = 登录项自启）
+```
+
+- `systemUptime` 是**距开机**秒数，不是距登录；留 180 秒余量给 FileVault / 慢启动。
+  极端情况（在登录界面停很久再登录）会被误判成「用户主动启动」而弹窗 —— 可接受，
+  因为**判错的代价只是多弹一个窗，且一次双击就能纠正**。
+- `secondsSinceUserQuit` 只在**菜单里点「退出」**那一处写（`Views.swift` 的退出确认）。
+  ⚠️ 绝不能写进 `applicationWillTerminate`：关机 / 注销也会触发它，
+  那样每次开机都会被认成「用户刚退出又重开」→ 静默彻底失效。`H60Wd` 就是钉这条的。
+- 时钟回拨会让时间差变负，判定里 `sinceQuit >= 0` 先排除（S29j/S29k）。
+
+### 69.4 为什么这条改动是安全的
+
+静默只影响**冷启动**那一次。App 已经在运行时，双击图标 / `open` 会送 `kAEReopen`（'rapp'），
+由 `registerReopenEntry()` 处理并**无条件开窗** —— 这条路径不经过本判定。实测：
+
+```
+关窗后窗口数 = 0   →   open -g（等同双击）   →   窗口数 = 1
+```
+
+所以最坏情况（判定误判成自启而没弹窗）用户双击一次就能看到窗口，不会「装了却找不到设置」。
+`H60We` 守住 reopen 监听不被误删。
+
+### 69.5 验证
+
+- `S29a–S29k`：十条纯逻辑断言（阈值两侧、手动重开优先、负时间差、独立 UserDefaults suite 不污染真实偏好）。
+  其中 **S29h 第一版是我自己写错的**（断言 `systemUptime` 为负时应弹窗）—— `systemUptime` 不可能为负，
+  那属于「给不会发生的场景加校验」，已删掉而不是给函数补防御。
+- `H60_W` 六条接线守卫：判定真的用在冷启动、主动退出只在菜单退出处记、reopen 监听仍在、负值排除仍在。
+- 全量 `PASS=130 FAIL=0`。
+
+### 69.6 顺带
+
+`HelpText.launchAtLogin` 补了一句：开机自启会静默进菜单栏，双击仍弹设置窗 ——
+界面上的说明和真实行为对齐（这条文案原来只说「登录时自动启动」，用户没法预期会不会弹窗）。

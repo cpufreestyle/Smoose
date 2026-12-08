@@ -96,6 +96,30 @@
 > 只是左右互换 —— 「有没有触发」类的断言发现不了这种错，必须把约定钉死。
 > 界面里仍保留「方向反了就把两个下拉框对调」的兜底（不同驱动投递的符号方向未必一致）。
 >
+> **2026-12-08 第六十一轮（用户「开机启动」→ 实况是已开启，但开机必弹设置窗；改为静默自启、双击仍弹窗；PASS=130 FAIL=0，已发 v1.5.8）**：
+> **先查现状再说结论**：`osascript` 显示系统登录项里已有 `Smoose → /Applications/Smoose.app, Application`，
+> 偏好 `launchAtLogin=True` —— 用户要的「开机启动」**本来就是开的**，不需要动注册。
+> 真正的问题是副作用：`openSettingsWindowOnLaunch()` 无条件弹窗（原注释「登录时也弹窗是可接受的小代价」），
+> 实测 `open /Applications/Smoose.app` → 窗口数 1，等于每次开机甩一个 900×450 窗到脸上。
+> **为什么不用 `NSApp.isActive`**（第四十轮试过）：纯 AppKit 入口 + `LSUIElement` 下恒 false，
+> 用它当门禁会让设置窗**永远打不开**，比弹窗更糟。LaunchServices 也没有可靠信号区分自启与双击
+> （两者都由 launchd 以 `application.<bundleid>.<serial>` 起进程）。
+> **采用两个可解释的代理信号**（纯函数 `LaunchPresentation.opensWindowOnLaunch`，在 `Model.swift`）：
+> ① 距上次「用户从菜单点退出」< 600 秒 → 弹窗（他手动重开）；② `ProcessInfo.systemUptime >= 180` → 弹窗；
+> ③ 否则静默进菜单栏。`systemUptime` 是距**开机**而非距登录，留 180 秒余量给 FileVault / 慢启动。
+> **两条硬约束**（都钉了守卫）：
+> - 主动退出标记**只能写在菜单「退出」那一处**，绝不能进 `applicationWillTerminate` ——
+>   关机 / 注销也会触发后者，那样每次开机都被当成「用户刚重开」，静默彻底失效（`H60Wd`）。
+> - 静默只管冷启动那一次；App 在跑时双击走 `kAEReopen`（'rapp'）**无条件开窗**，这条路径必须原样保留
+>   （`H60We`）。实测安全网有效：关窗后 0 个 → `open -g` → 1 个。
+> **判错可自救**：最坏就是该静默时弹了窗（或反之），用户双击一次即可纠正 —— 不会出现「装了找不到设置」。
+> **验证**：新增 `S29a–S29k`（十条纯逻辑，含阈值两侧、手动重开优先、时钟回拨负差被排除、
+> 用独立 UserDefaults suite 不污染真实偏好）+ `H60_W`（六条接线守卫）。
+> 其中 **S29h 是我自己写错的断言**（要求 `systemUptime` 为负时弹窗）—— 该场景不可能发生，
+> 按「不给不会发生的事加校验」直接删断言，而不是给函数补防御。
+> 另外 `HelpText.launchAtLogin` 补上「开机静默进菜单栏、双击仍弹窗」，让界面说明与真实行为一致
+> （原来只写「登录时自动启动」，用户无法预期会不会弹窗）。
+>
 > **2026-12-07 第六十轮（用户「刚有报错」→ 定位并修复 v1.5.6 的真机崩溃：指针 event client 被提前 dealloc；PASS=129 FAIL=0，已发 v1.5.7）**：
 > **症状**：`DiagnosticReports/Retired/Smoose-2026-12-07-230053.ips` ——
 > `EXC_BREAKPOINT` + `asi: BUG IN CLIENT OF LIBPLATFORM: os_unfair_lock is corrupt`；

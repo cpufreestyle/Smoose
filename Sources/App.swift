@@ -204,16 +204,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// 冷启动时判断是否打开设置窗口。
-    /// 用户双击桌面图标启动时 LaunchServices 会激活 App；
-    /// 而登录项启动（launchAtLogin=true）时 App 保持后台，不应弹窗口扔到用户脸上。
-    /// 所以等 0.8s 看 isActive：激活了才证明是用户主动启动。
+    /// 冷启动时判断是否打开设置窗口：登录项自启 → 静默；用户自己启动 → 弹窗。
+    /// 判据见 `LaunchPresentation.opensWindowOnLaunch`（距开机时长 + 主动退出时间戳）。
+    /// 延迟 0.8s 是为了等菜单栏图标与 HID 初始化就位，再开窗。
     private func openSettingsWindowOnLaunch() {
-        // 冷启动总是打开设置窗口。
-        // 之前用 NSApp.isActive 门禁想区分「用户双击」和「登录项启动」，
-        // 但纯 AppKit 入口下 activate 时机不可靠，isActive 恒 false，窗口反而打不开。
-        // 用户的核心诉求是「双击桌面图标能弹出窗口」，必须保证；
-        // 登录时也弹窗是可接受的小代价。
+        // 开机自启（登录项）时**静默进菜单栏**，用户双击图标时才弹设置窗。
+        // 判定用 LaunchPresentation：距开机 < 180 秒算自启，除非刚被用户从菜单里
+        // 主动退出过（那是他自己重开）。
+        // 之前用 NSApp.isActive 门禁失败过（纯 AppKit 入口下恒 false，窗口永远打不开），
+        // 所以这次用「距开机时长 + 主动退出时间戳」这两个能解释、也能单测的信号。
+        // 判错可自救：App 已在运行时双击图标走 kAEReopen 监听（registerReopenEntry），
+        // 那条路径无条件弹窗，不经过这里。
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let sinceQuit = LaunchIntentStore.secondsSinceUserQuit()
+        guard LaunchPresentation.opensWindowOnLaunch(systemUptime: uptime,
+                                                    secondsSinceUserQuit: sinceQuit) else {
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             self?.openSettingsWindow()
         }

@@ -828,6 +828,37 @@ require(brokenItems[0].level == .fail, "S25b 未授权必须报红")
 require(brokenItems[1].level == .warn, "S25c 暂停接管必须报黄")
 require(brokenItems[3].level == .warn, "S25d 前台未知必须报黄")
 
+// S29: 开机自启静默、用户手动重开仍弹窗（2026-12-08 第六十一轮）
+// 判据必须是纯函数 + 可注入时间，否则「开机到底弹不弹窗」这种事没法验证。
+require(LaunchPresentation.opensWindowOnLaunch(systemUptime: 20, secondsSinceUserQuit: nil) == false,
+        "S29a 刚开机 20 秒且无退出记录 = 登录自启 → 静默")
+require(LaunchPresentation.opensWindowOnLaunch(systemUptime: 179.9, secondsSinceUserQuit: nil) == false,
+        "S29b 阈值内仍算自启")
+require(LaunchPresentation.opensWindowOnLaunch(systemUptime: 180.1, secondsSinceUserQuit: nil) == true,
+        "S29c 过阈值 = 用户自己启动 → 弹窗")
+require(LaunchPresentation.opensWindowOnLaunch(systemUptime: 30, secondsSinceUserQuit: 15) == true,
+        "S29d 刚主动退出过又启动 = 手动重开 → 必须弹窗（哪怕在开机阈值内）")
+require(LaunchPresentation.opensWindowOnLaunch(systemUptime: 30, secondsSinceUserQuit: 599) == true,
+        "S29e 主动退出窗口内仍弹窗")
+require(LaunchPresentation.opensWindowOnLaunch(systemUptime: 30, secondsSinceUserQuit: 601) == false,
+        "S29f 退出太久之前 → 回到「开机阈值」判定")
+require(LaunchPresentation.opensWindowOnLaunch(systemUptime: 900, secondsSinceUserQuit: 3600) == true,
+        "S29g 早已开机 → 一律弹窗")
+// 时间戳存取：用独立 suite，绝不污染真实偏好
+let lqDefaults = UserDefaults(suiteName: "smoose.harness.\(getpid())")!
+lqDefaults.removePersistentDomain(forName: "smoose.harness.\(getpid())")
+require(LaunchIntentStore.secondsSinceUserQuit(defaults: lqDefaults) == nil,
+        "S29h 没记录时返回 nil（而不是 0，0 会被当成「刚刚退出过」）")
+LaunchIntentStore.markUserQuit(now: 1_000_000, defaults: lqDefaults)
+require(LaunchIntentStore.secondsSinceUserQuit(now: 1_000_030, defaults: lqDefaults) == 30,
+        "S29i 写入后能算出距今秒数")
+require(LaunchIntentStore.secondsSinceUserQuit(now: 999_990, defaults: lqDefaults) == -10,
+        "S29j 时钟回拨时返回负值，由判定函数按「不可信」处理")
+require(LaunchPresentation.opensWindowOnLaunch(systemUptime: 30,
+        secondsSinceUserQuit: LaunchIntentStore.secondsSinceUserQuit(now: 999_990, defaults: lqDefaults)) == false,
+        "S29k 负数时间差不该被当成「刚退出过」而误弹窗")
+lqDefaults.removePersistentDomain(forName: "smoose.harness.\(getpid())")
+
 if failures == 0 { print("S-OK") } else { exit(1) }
 MSWIFT
 if "$SWIFTC" $SMOOSE_SWIFT_EXTRA -Onone -sdk "$SDK" -target arm64-apple-macos14.0 \
@@ -2501,6 +2532,23 @@ fi
 # 构建要留未 strip 副本，否则崩溃报告里我们自己的帧全是「无符号」
 /bin/echo "$(cat "$ROOT/build.sh")" | /usr/bin/grep -q 'unstripped' || H59WFAILS="$H59WFAILS H59Wf"
 if [ -z "$H59WFAILS" ]; then ok "H59_W 旧 event client 保活 / 重建点前必先 retire / 保留未 strip 副本"; else bad "H59_W 指针 client 生命周期没接上$H59WFAILS"; fi
+
+echo "== H60_W: 开机静默启动接线（2026-12-08 第六十一轮）=="
+# 光有纯函数不够：必须真的用在冷启动路径上，而且不能破坏「双击图标弹窗」那条主路径。
+H60WFAILS=""
+/bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'LaunchPresentation.opensWindowOnLaunch(systemUptime:' || H60WFAILS="$H60WFAILS H60Wa"
+/bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'ProcessInfo.processInfo.systemUptime' || H60WFAILS="$H60WFAILS H60Wb"
+/bin/echo "$(cat "$ROOT/Sources/Views.swift")" | /usr/bin/grep -q 'LaunchIntentStore.markUserQuit()' || H60WFAILS="$H60WFAILS H60Wc"
+# 关键约束：markUserQuit 只能出现在「菜单点退出」那里。写进 applicationWillTerminate
+# 的话，关机/注销也会触发它，下次开机就被误判成「用户刚重开」→ 静默失效。
+if /bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'markUserQuit'; then
+  H60WFAILS="$H60WFAILS H60Wd(App.swift 里不该写主动退出标记)"
+fi
+# 双击弹窗那条路必须还在（'rapp' = 0x72617070）
+/bin/echo "$(cat "$ROOT/Sources/App.swift")" | /usr/bin/grep -q 'andEventID: AEEventID(0x72617070)' || H60WFAILS="$H60WFAILS H60We(双击 reopen 监听丢了)"
+# 纯逻辑侧：负时间差（时钟回拨）必须被排除，否则会被当成「刚退出过」而误弹窗
+/bin/echo "$(cat "$ROOT/Sources/Model.swift")" | /usr/bin/grep -q 'sinceQuit >= 0' || H60WFAILS="$H60WFAILS H60Wf"
+if [ -z "$H60WFAILS" ]; then ok "H60_W 冷启动走判定 / 主动退出只在菜单退出处记 / 双击 reopen 弹窗未被破坏"; else bad "H60_W 开机静默启动没接上$H60WFAILS"; fi
 
 echo "== I: 加速度接管签名对 HID 参数漂移敏感（2026-11-06，编译真 PointerController.swift）=="
 # 背景（用户 2026-11-06 反馈「鼠标静置后再动起步发黏、慢慢恢复正常」）：
